@@ -652,12 +652,12 @@ function renderHead(frame) {
   $('spot').textContent = state.spot ? `${fmtUsd(state.spot)}${NB}$` : '—';
   const dot = $('ws-dot');
   const age = state.lastQuoteAt ? (clock.now() - state.lastQuoteAt) / 1000 : null;
-  const { stale = 0, total = 0, options = false } = frame?.freshness ?? {};
+  const { stale = 0, total = 0, options = false, notable = false } = frame?.freshness ?? {};
   let tone = '';
   let text = 'котировок пока нет';
   if (options) [tone, text] = ['warn', 'опционы устарели'];
   else if (total && stale >= total) [tone, text] = ['bad', 'котировки устарели'];
-  else if (stale) [tone, text] = ['warn', `устарели ${stale} из ${total}`];
+  else if (notable) [tone, text] = ['warn', `устарели ${stale} из ${total}`];
   else if (age != null && age < 60 && total) [tone, text] = ['live', 'котировки живые'];
   else if (age != null) [tone, text] = ['warn', 'поток молчит'];
   dot.className = `dot ${tone}`;
@@ -861,20 +861,8 @@ function renderStrategy(frame) {
   renderTable('strategy', $('strategy-table'), STRATEGY_COLUMNS, rows);
   const note = [];
   if (s) {
-    if (s.btcAnnual != null) {
-      note.push(`Для сравнения на тех же траекториях: USDT ${fmtPct(s.usdtGeo, 2)} в год, BTC в среднем ${fmtSigned(s.btcAnnual, 1)}, типичный исход ${fmtSigned(s.btcAnnualMedian, 0)}.`);
-      const line = fmtSigned(s.scenario?.growth, 0);
-      note.push(
-        state.scenarioInfo?.typed
-          ? `Рост BTC ${line} в год задан вами: это рост центральной линии, средняя цена при таком разбросе растёт быстрее.`
-          : 'Без прогноза: средняя цена BTC как в опционах.',
-      );
-      if (rows.length && !state.scenarioInfo?.typed) {
-        note.push(`«При росте BTC» в карточках — рост центральной линии, как в настройках. Без прогноза она ${line} в год при средней цене ${fmtSigned(s.btcAnnual, 1)}: глубокие падения тянут её вниз сильнее, чем такие же росты — вверх.`);
-      }
-    }
+    if (s.btcAnnual != null) note.push(`Для сравнения: USDT ${fmtPct(s.usdtGeo, 2)} в год, BTC в среднем ${fmtSigned(s.btcAnnual, 1)} — ${state.scenarioInfo?.typed ? 'при росте, который задали вы' : 'без прогноза, как в опционах'}.`);
     if (s.skipped.length) note.push(`Не участвуют, расчёт позже горизонта: ${listWords(s.skipped.map((x) => termName(x.duration)))}.`);
-    if (s.scenario) note.push(`Траекторий ${fmtUsd(s.scenario.paths)}, независимых отрезков истории — около ${Math.round(s.scenario.independent)}.`);
   }
   $('strategy-note').textContent = note.join(' ');
 }
@@ -926,19 +914,29 @@ function renderSells(frame) {
 
 // ───────────────────────────────────────────────────────── состояние данных
 
+/** Доля устаревших котировок, с которой об этом говорит шапка. */
+const STALE_SHARE = 0.05;
+
 /** Сколько котировок устарело и годятся ли опционы. */
 function freshness(frame) {
   const buy = frame.buy ?? [];
   const sell = frame.sell ?? [];
+  const stale = (buy.staleCount || 0) + (sell.staleCount || 0);
+  const total = buy.length + sell.length;
+  // Одна истёкшая котировка из трёхсот — обычное дело: шапка мигала бы без повода.
+  // Важно, если устарело больше двадцатой части или оферта, о которой было решение.
+  const lost = buy.some((r) => r.quoteStale && `${r.productId}|${r.strike}` === state.advised);
+  if (!lost && frame.decision.best) state.advised = `${frame.decision.best.productId}|${frame.decision.best.strike}`;
   return {
-    stale: (buy.staleCount || 0) + (sell.staleCount || 0),
-    total: buy.length + sell.length,
+    stale,
+    total,
+    notable: stale > total * STALE_SHARE || lost,
     options: Boolean(buy.optionsStale || sell.optionsStale) && buy.length + sell.length > 0,
   };
 }
 
 function renderState(frame) {
-  const { stale, total, options } = frame.freshness;
+  const { stale, total, options, notable } = frame.freshness;
   const age = state.lastOptionsAt ? Math.round((clock.now() - state.lastOptionsAt) / 60_000) : null;
   const lines = [];
   if (frame.bare?.length && !options) lines.push(`Нет цен опционов для сроков: ${frame.bare.map(termName).join(', ')}.`);
@@ -946,7 +944,7 @@ function renderState(frame) {
   if (stale) lines.push(stale >= total ? 'Устарели все котировки, советы приостановлены.' : `Устарели ${stale} котировок из ${total}, в советы они не идут.`);
   if (state.rate?.warn) lines.push(`${state.rate.label}: ${state.rate.warn}.`);
   if (!lines.length) lines.push(total ? `Котировки живые: ${total} оферт.` : 'Оферт пока нет.');
-  $('stale-short').textContent = options || stale || state.rate?.warn || state.errors.length ? '— есть замечания' : '— всё свежее';
+  $('stale-short').textContent = options || notable || state.rate?.warn || state.errors.length ? '— есть замечания' : '— всё свежее';
   if (!isOpen('diag')) return;
   $('stale-banner').textContent = lines.join(' ');
 

@@ -140,7 +140,7 @@ async function open({ snap = snapshot(), prefs = {}, net = () => undefined, at =
 
   const market = { snap };
   const live = (q, life = 50_000) => {
-    const f = (l) => (l || []).map((x) => ({ ...x, expiredAt: String(Math.round(exchange() + life)) }));
+    const f = (l) => (l || []).map((x) => ({ ...x, expiredAt: String(Math.round(exchange() + (market.expired?.has(x) ? -5_000 : life))) }));
     return { ...q, buyLowPrice: f(q.buyLowPrice), sellHighPrice: f(q.sellHighPrice) };
   };
   const answer = (u) => {
@@ -205,11 +205,25 @@ async function open({ snap = snapshot(), prefs = {}, net = () => undefined, at =
   return {
     $, text, sleep, until, hits, market, problems, store,
     hero: () => ({ status: text('d-status'), big: text('d-big'), todo: text('d-todo'), act: text('d-act'), cap: text('d-cap') }),
-    settled: () => until(() => !/Загружа/.test(text('d-status'))),
+    settled: () => until(() => text('d-status') && !/Загружа/.test(text('d-status'))),
     set: (id, value) => $(id).oninput({ target: { value } }),
     jump: (ms) => (shift += ms),
     elapsed: () => exchange() - snap.now - at,
   };
+}
+
+/** Поток, в котором у части оферт ставка истекла: pick(оферта, номер) — какие. */
+async function expired(pick) {
+  const p = await open();
+  await p.settled();
+  await p.sleep(2_500);
+  let k = 0;
+  const S = p.market.snap;
+  p.market.expired = new Set();
+  for (const x of S.products.filter((y) => !y.isVipProduct)) for (const l of S.quotes[x.productId].buyLowPrice) if (pick(x, l, k++)) p.market.expired.add(l);
+  const want = () => /устарели/.test(p.text('ws-text'));
+  await p.until(want, 8_000);
+  return { stream: p.text('ws-text') };
 }
 
 const no = (part, what = DOWN) => (u) => (u.includes(part) ? what : undefined);
@@ -359,6 +373,15 @@ export const SCENARIOS = {
     await p.settled();
     await p.sleep(5_000);
     return { ...p.hero(), stream: p.text('ws-text'), diag: p.text('diag') };
+  },
+  'устарела одна': () => expired((x, l, k) => k === 0),
+  'устарела советуемая': () => expired((x, l) => x.duration === '36d' && Number(l.selectPrice) === 32000),
+  'устарела десятая часть': () => expired((x, l, k) => k % 4 === 0),
+  async 'примечание стратегии'() {
+    const p = await open({ prefs: { mode: 'strategy', open: { fronts: true } } });
+    await p.settled();
+    await p.until(() => p.text('strategy-note').length > 20, 20_000);
+    return { note: p.text('strategy-note') };
   },
   /** Шапка: окно оферты, о которой решение, а не 8-часового продукта. */
   async 'окно подписки'() {

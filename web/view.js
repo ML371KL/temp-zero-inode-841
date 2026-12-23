@@ -2,7 +2,7 @@
 // настройки, на выходе строки — поэтому решение словами проверяется тестом.
 
 import { fmtEdge, fmtLimit, fmtMoney, fmtPct, fmtSigned, fmtSpan, fmtUsd, fmtBtc, listWords, plural, termName, NB } from './format.js';
-import { dealsPerYear, EDGE_MIN, isStale, LIMIT_FACT, NEED_MAX_DAYS, NOTIONAL_USDT, versusLimit } from './pay.js';
+import { dealsPerYear, EDGE_MIN, EDGE_SDS, isStale, LIMIT_FACT, NEED_MAX_DAYS, NOTIONAL_USDT, versusLimit } from './pay.js';
 import { NEED } from './need.js';
 import { volAt } from './surface.js';
 import { YEAR_DAYS } from './quant.js';
@@ -85,13 +85,13 @@ export function decisionWords(frame, ui) {
   if (d.kind === 'unsure') {
     return {
       tone: 'warn',
-      status: 'Преимущество меньше погрешности',
+      status: 'Прибавка в пределах погрешности',
       eye: `Лучшая оферта сверх ${base.over}`,
       big: fmtEdge(best.pay.edge),
       cap: `годовых: ${offer(best)}`,
-      todo: ['Держать USDT', 'Оценка слишком неточная'],
+      todo: ['Держать USDT', 'Прибавка может быть случайной'],
       act:
-        `Погрешность этой оценки ±${ppUp(best.pay.edgeSd)} годовых — больше самого преимущества. ` +
+        `Чтобы советовать, прибавка должна быть вдвое больше погрешности, а она ±${ppUp(best.pay.edgeSd)} годовых. ` +
         `${onSum(best)} вышло бы около ${fmtMoney(best.money.gain)} за ${termName(best.duration)} при шансе ${fmtPct(best.pConv, 0)} получить BTC по${NB}${fmtUsd(best.strike)}.`,
     };
   }
@@ -125,7 +125,7 @@ export function decisionWords(frame, ui) {
     todo: ['Держать USDT', d.pays ? 'Подходящей оферты нет' : 'Ни одна оферта не окупается'],
     act: d.pays
       ? `Окупаются ${d.pays} ${plural(d.pays, 'оферта', 'оферты', 'оферт')} из ${d.counted}, но ${listWords(cut)}.`
-      : `За риск платят меньше, чем нужно по истории с ${NEED.from.slice(0, 4)} года, — ${where}.` + (short ? ` Ближе всех ${offer(near)}: в пересчёте на год минус ${pp(near.pay.edge)} к ${base.to}.` : ''),
+      : `За риск платят меньше, чем нужно по истории с ${NEED.from.slice(0, 4)} года, — ${where}.` + (!short ? '' : near.pay.edge > -0.0005 ? ` Ближе всех ${offer(near)}: почти вровень с ${base.over === 'T-bill' || base.over === 'SOFR' ? base.over : base.name.toLowerCase()}.` : ` Ближе всех ${offer(near)}: в пересчёте на год минус ${pp(near.pay.edge)} к ${base.to}.`),
   };
 }
 
@@ -168,8 +168,10 @@ export function facts(frame, ui, { rate, histVol }) {
   const d = frame.decision;
   const live = frame.buy.filter((r) => !isStale(r));
   // Окупаемость — только о посчитанных: у длинных сроков оценки нет.
-  const counted = live.filter((r) => r.pay?.edge != null);
-  const pays = live.filter((r) => r.pay?.edge > 0 && !r.belowAlt && !r.laddered);
+  // И только в пределах порога шанса, как шкала и решение рядом.
+  const maxP = ui.maxP ?? 1;
+  const counted = live.filter((r) => r.pay?.edge != null && r.pConv <= maxP);
+  const pays = counted.filter((r) => r.pay.edge > 0 && !r.belowAlt && !r.laddered);
   const terms = [...new Map(pays.map((r) => [r.duration, r.timing.yieldDays])).entries()].sort((a, b) => a[1] - b[1]).map(([t]) => t);
   const T = 30 / YEAR_DAYS;
   const spot = live[0]?.spot;
@@ -187,7 +189,7 @@ export function facts(frame, ui, { rate, histVol }) {
     {
       name: 'Окупаются',
       value: d.state === 'wait' ? '—' : `${pays.length} из ${counted.length}`,
-      text: d.state === 'wait' ? (d.counted === 0 && !frame.missing ? 'Оценки для этих сроков нет.' : 'Считать пока не из чего.') : pays.length ? `Только ${termList(terms)}. С шансом до ${fmtLimit(ui.maxP ?? 1)} — ${pays.filter((r) => r.pConv <= (ui.maxP ?? 1)).length}.` : 'Ни на одном сроке.',
+      text: d.state === 'wait' ? (d.counted === 0 && !frame.missing ? 'Оценки для этих сроков нет.' : 'Считать пока не из чего.') : !counted.length ? `Оферт с шансом до ${fmtLimit(maxP)} нет.` : pays.length ? `С шансом до ${fmtLimit(maxP)}: ${termList(terms)}.` : `С шансом до ${fmtLimit(maxP)} — ни на одном сроке.`,
     },
     {
       name: 'Ждут от BTC',
@@ -228,7 +230,8 @@ export function parkHtml(frame, ui) {
   const d = frame.decision;
   if (d.state === 'wait') return `<p class="note">${decisionWords(frame, ui).act}</p>`;
   const base = baseOf(frame);
-  let rows = d.list.slice(0, 6);
+  // Советуемая оферта — первой, даже если выше неё по преимуществу стоят неточные.
+  let rows = (d.state === 'take' ? [d.best, ...d.list.filter((r) => r !== d.best)] : d.list).slice(0, 6);
   let lead = '';
   if (!rows.length) {
     rows = d.near.slice(0, 3);
@@ -337,7 +340,7 @@ const tagLine = (r) => (r.bestTag ? `<span class="soft sm">${r.bestTag}</span>` 
 /** Одна и та же величина до и после ввода цены покупки: итог за горизонт к удержанию. */
 const holdColumn = {
   name: 'К «держать BTC»',
-  cell: (r) => (r.vsHold == null ? '—' : `${fmtMoney(r.vsHoldMoney, true)} <span class="soft">${fmtSigned(r.vsHold, 1)}</span>`),
+  cell: (r) => (r.vsHold == null ? '—' : `<span class="nw">${fmtMoney(r.vsHoldMoney, true)} <span class="soft">${fmtSigned(r.vsHold, 1)}</span></span>`),
   cls: (r) => tone(r.vsHold),
 };
 
@@ -362,11 +365,21 @@ export function sellHtml(frame, ui, spot, { historyFailed = false } = {}) {
   const counted = live.filter((r) => r.pay?.edge != null);
   const pays = counted.filter((r) => r.pay.edge > 0 && r.fits !== false && !r.laddered);
   const long = live.some((r) => r.pay?.why === 'срок');
+  // По одной оферте на срок, ближе всех к окупаемости: таблица без цены покупки и
+  // сравнение с лимитным ордером в выводе.
+  const by = new Map();
+  for (const r of counted) {
+    if (r.laddered || r.fits === false || !(r.strike > spot)) continue;
+    if (!by.has(r.duration) || by.get(r.duration).pay.edge < r.pay.edge) by.set(r.duration, r);
+  }
+  const best = [...by.values()].sort((a, b) => a.timing.tauDays - b.timing.tauDays).map((r) => ({ ...r, vs: sellLimit(r, spot) }));
+  // Лимитный ордер назван, только если он лучше на каждом сроке.
+  const limit = best.length > 0 && best.every((r) => r.vs?.money > 0);
   const verdict = !counted.length
     ? `Окупается ли Sell High, оценить не по чему: истории хватает на сроки до ${NEED_MAX_DAYS} дней`
     : pays.length
-      ? `Против «просто держать BTC» окупаются ${pays.length} из ${counted.length} оферт Sell High`
-      : `Sell High сейчас не окупается ни на одном сроке${long ? ` до ${NEED_MAX_DAYS} дней` : ''}: выгоднее держать BTC или поставить лимитный ордер на продажу`;
+      ? `По истории против «просто держать BTC» окупаются ${pays.length} из ${counted.length} оферт Sell High`
+      : `По истории Sell High сейчас не окупается ни на одном сроке${long ? ` до ${NEED_MAX_DAYS} дней` : ''}: выгоднее держать BTC${limit ? ' или поставить лимитный ордер на продажу' : ''}`;
   const lead = `<p class="lead">${verdict}</p>`;
   // Шанс, ожидание и итог считаются по траекториям, а порядок движений в них — из истории.
   if (frame.noHistory) {
@@ -378,15 +391,10 @@ export function sellHtml(frame, ui, spot, { historyFailed = false } = {}) {
   const note = (rows) =>
     `«К держать BTC» — разница за ${ui.horizon} дней на ${qty(rows)} и в процентах от сегодняшней цены` +
     `${frame.scenarioInfo?.typed ? ' при вашем росте BTC' : ', по ценам опционов, без прогноза'}. «Нужно» — по истории.` +
+    `${rows.some((r) => r.vsHold > 0) ? ` Плюс — оттого, что после продажи доллары под ${baseOf(frame).name === 'T-bill' ? 'T-bill' : `${fmtPct(frame.riskFree, 2)} годовых`} растут быстрее фьючерсов на BTC.` : ''}` +
     `${rows.some((r) => r.vsHold == null) ? ` Прочерк — расчёт позже ${ui.horizon} дней.` : ''} ${SLIP}`;
   if (!frame.basis) {
-    // Без цены покупки: по одной оферте на срок, ближе всех к окупаемости.
-    const by = new Map();
-    for (const r of live) {
-      if (r.pay?.edge == null || r.laddered || r.fits === false || !(r.strike > spot)) continue;
-      if (!by.has(r.duration) || by.get(r.duration).pay.edge < r.pay.edge) by.set(r.duration, r);
-    }
-    const rows = [...by.values()].sort((a, b) => a.timing.tauDays - b.timing.tauDays).map((r) => ({ ...r, vs: sellLimit(r, spot) }));
+    const rows = best;
     if (!rows.length) return `${lead}<p class="note">Подходящих оферт Sell High нет.</p>`;
     const cols = [
       { name: 'Срок и страйк', cell: (r) => `${vip(r)}<b>${termName(r.duration)} · ${fmtUsd(r.strike)}</b>` },

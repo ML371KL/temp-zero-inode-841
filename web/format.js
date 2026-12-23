@@ -37,6 +37,7 @@ export const fmtLimit = (p) => fmtPct(p, Math.abs(p * 100 - Math.round(p * 100))
  */
 export function fmtEdge(x, floor = 0.03) {
   if (bad(x)) return '—';
+  if (Math.abs(x) < 0.0005) return `0${NB}%`;
   return fmtSigned(x < floor && Math.round(x * 1000) >= Math.round(floor * 1000) ? floor - 0.001 : x, 1);
 }
 

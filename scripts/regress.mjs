@@ -1,5 +1,5 @@
 // Регрессии правок 24.12.2026: на версии e849a5a падают все, кроме замера скорости и «0 мин»;
-// разделы «Доработка 1» — на версии df16f05. Страница целиком — page.mjs.
+// разделы «Доработка 1» — на версии df16f05, «Доработка 2» — на b94172f. Страница целиком — page.mjs.
 //
 //   node scripts/regress.mjs                     — на этой версии
 //   WEB_DIR=/путь/к/старому/web node scripts/regress.mjs — на другой
@@ -436,9 +436,9 @@ export async function run({ ok, section }) {
     }
     return [n > 100 && worst < 1e-5 && N.d.length === 6, `строк ${n}, расхождение ${worst.toExponential(1)}`];
   });
-  await test('36d 32 000 на срезе: около +1,6 п.п. и 16 $ на 10 000', () => {
+  await test('36d 32 000 на срезе: около +1,4 п.п. и 14 $ на 10 000', () => {
     const r = f.decision.best;
-    return [r.duration === '36d' && r.strike === 32000 && Math.abs(r.pay.edge - 0.016) < 0.0015 && Math.abs(r.money.gain - 16) < 1.5, `${pc(r.pay.edge)}, ${r.money.gain.toFixed(1)} $`];
+    return [r.duration === '36d' && r.strike === 32000 && Math.abs(r.pay.edge - 0.0136) < 0.0015 && Math.abs(r.money.gain - 13.6) < 1.5, `${pc(r.pay.edge)}, ${r.money.gain.toFixed(1)} $`];
   });
   await test('сроки длиннее 130 дней и шанс ниже 2,5 % — без оценки и не в советах', () => {
     const far = f.buy.filter((r) => r.timing.tauDays > 130 || r.pRN < 0.025);
@@ -451,7 +451,7 @@ export async function run({ ok, section }) {
     return [Math.abs(m - (a + b) / 2) < 1e-12 && P.needShare('SellHigh', 1.75, 0.1).need > 1, `${pc(a, 0)} и ${pc(b, 0)} → ${pc(m, 0)}`];
   });
   await test('решение: меньше 3 п.п. — держать, 3 и больше — брать, нет окупающихся — держать', () => {
-    const row = (edge, o = {}) => ({ duration: '36d', strike: 32000, i: 0.01, spot: 46000, sum: 10000, pConv: 0.06, fits: true, timing: { yieldDays: 36, tauDays: 36.6 }, pay: { edge, edgeSd: 0.02, gain: edge / 10, paid: 0.6, need: 0.4 }, money: { gain: edge * 1000, bad: 2000, interest: 100 }, size: {}, ...o });
+    const row = (edge, o = {}) => ({ duration: '36d', strike: 32000, i: 0.01, spot: 46000, sum: 10000, pConv: 0.06, fits: true, timing: { yieldDays: 36, tauDays: 36.6 }, pay: { edge, edgeSd: 0.01, gain: edge / 10, paid: 0.6, need: 0.4 }, money: { gain: edge * 1000, bad: 2000, interest: 100 }, size: {}, ...o });
     const say = (rows, missing = '') => {
       const d = P.decide(rows, { maxP: 0.15, missing });
       return [d, V.decisionWords({ decision: d, scale: [], buy: rows }, { maxP: 0.15 })];
@@ -571,6 +571,7 @@ export async function run({ ok, section }) {
   });
   // ─────────────────────────────────────────────── доработка 1: на df16f05 падают все
   const page = await runAll(['старый файл ставки', 'только депозит', 'опционы пустые', 'продать, опционы пустые', 'висит ставка', 'висит лестница', 'висят опционы', 'продать без истории', 'ожидание у длинных сроков', 'продать: до и после цены', 'график после 08:00', 'VIP в пятницу', 'часы спешат', 'окно подписки']);
+  const page2 = await runAll(['устарела одна', 'устарела советуемая', 'устарела десятая часть', 'примечание стратегии']);
   const seen = (n) => {
     if (page[n].error) throw new Error(page[n].error);
     return page[n];
@@ -617,9 +618,9 @@ export async function run({ ok, section }) {
     return [g.decision.state === 'wait' && /Истории хватает на сроки до 130 дней/.test(text) && !/не окупается|Ни на одном|нужно по истории/.test(text), all[0].act];
   });
   await test('«окупаются N из M» — из посчитанных, без сроков, где оценки нет', () => {
-    const n = f.buy.filter((r) => r.pay.edge != null).length;
-    const v = V.facts(f, uiOf(), { rate: null, histVol: 0.5 })[1].value;
-    return [n < f.buy.length && v.endsWith(`из ${n}`), `${v}; всего оферт ${f.buy.length}`];
+    const at = (maxP) => { const n = f.buy.filter((r) => r.pay.edge != null && r.pConv <= maxP).length; const v = V.facts(f, uiOf({ maxP }), { rate: null, histVol: 0.5 })[1].value; return [v.endsWith(`из ${n}`), v]; };
+    const [a, b] = [at(1), at(0.15)];
+    return [a[0] && b[0] && f.buy.filter((r) => r.pay.edge != null).length < f.buy.length, `${a[1]}, с шансом до 15 % — ${b[1]}; всего оферт ${f.buy.length}`];
   });
   await test('«Продать» без истории: вместо карточек — чего не хватает', () => {
     const s = seen('продать без истории');
@@ -702,10 +703,14 @@ export async function run({ ok, section }) {
   });
 
   section('Доработка 1 — таблица «нужно»');
-  await test('8 часов и 1 день: уровень настоящих улыбок, а не завышенный', () => {
-    // На 12.2024–12.2026 «нужно» по улыбкам 108 и 113, модель давала 134 и 125.
-    const at = (d, p) => P.needShare('BuyLow', d, p).need;
-    return [at(0.75, 0.15) > 0.7 && at(0.75, 0.15) < 0.95 && at(1.75, 0.15) > 0.7 && at(1.75, 0.15) < 0.95 && Math.abs(at(35.75, 0.15) - 0.68) < 0.02, `8h ${pc(at(0.75, 0.15), 0)}, 1d ${pc(at(1.75, 0.15), 0)}, 36d ${pc(at(35.75, 0.15), 0)}`];
+  await test('таблица «нужно»: строки Buy Low у ориентиров, посчитанных независимо', () => {
+    // Вторая проверка, своя реализация: 1 день — 89 / 95 / 93 / 90 / 90 при шансе 5 / 10 / 15 / 25 / 40 %;
+    // 8 часов без множителя потери — 103 / 98 / 95 / 93 / 92 минус приведение платы (до 6 пунктов).
+    const at = (d) => [0.05, 0.1, 0.15, 0.25, 0.4].map((p) => P.needShare('BuyLow', d, p).need * 100);
+    const [h, d] = [at(0.75), at(1.75)];
+    const near = (x, y, lo, hi) => x.every((v, j) => v - y[j] >= lo && v - y[j] <= hi);
+    const long = [0.1, 0.15, 0.25, 0.4].every((p) => P.needShare('BuyLow', 35.75, p).need > [0.584, 0.676, 0.753, 0.825][[0.1, 0.15, 0.25, 0.4].indexOf(p)] + 0.02);
+    return [near(d, [89, 95, 93, 90, 90], -1, 4) && near(h, [103, 98, 95, 93, 92], -7, 1) && long, `8h ${h.map((x) => x.toFixed(0)).join('/')}, 1d ${d.map((x) => x.toFixed(0)).join('/')}`];
   });
   await test('таблицы руководства равны need.js', async () => {
     const { NEED } = await import(new URL('need.js', WEB));
@@ -716,14 +721,16 @@ export async function run({ ok, section }) {
   });
 
   section('Доработка 1 — решение и тексты');
-  const fake = (edge, o = {}) => ({ productId: 'x', direction: 'BuyLow', duration: '36d', strike: 32000, i: 0.01, spot: 46000, sum: 10000, pConv: 0.06, pRN: 0.06, fits: true, timing: { yieldDays: 36, tauDays: 36.6, lockDays: 36.6, settle: 1 }, pay: { edge, edgeSd: 0.02, gain: edge / 10, paid: 0.6, need: 0.4 }, money: { gain: edge * 1000, bad: 2000, interest: 100, base: 40 }, size: {}, ...o });
+  const fake = (edge, o = {}) => ({ productId: 'x', direction: 'BuyLow', duration: '36d', strike: 32000, i: 0.01, spot: 46000, sum: 10000, pConv: 0.06, pRN: 0.06, fits: true, timing: { yieldDays: 36, tauDays: 36.6, lockDays: 36.6, settle: 1 }, pay: { edge, edgeSd: 0.01, gain: edge / 10, paid: 0.6, need: 0.4 }, money: { gain: edge * 1000, bad: 2000, interest: 100, base: 40 }, size: {}, ...o });
   const say = (rows, o = {}) => { const d = P.decide(rows, { maxP: 0.15, ...o }); return [d, V.decisionWords({ decision: d, scale: [], buy: rows }, uiOf())]; };
-  await test('преимущество меньше собственной погрешности — «Держать USDT»', () => {
+  await test('преимущество меньше двух погрешностей — «Держать USDT»', () => {
     const wide = fake(0.044, { pay: { edge: 0.044, edgeSd: 0.115, gain: 0.004, paid: 0.6, need: 0.4 } });
     const [a, wa] = say([wide]);
     // Рядом есть оферта поменьше, но надёжная, — советуется она.
     const [b, wb] = say([wide, fake(0.035, { strike: 34000 })]);
-    return [a.kind === 'unsure' && wa.todo[0] === 'Держать USDT' && /11,5/.test(wa.act) && b.kind === 'take' && b.best.strike === 34000 && /34/.test(wb.todo[0]), `${wa.todo.join(' / ')}; ${wb.todo[0]}`];
+    // Одной погрешности мало: +4,4 при ±3 — тоже «держать».
+    const [c] = say([fake(0.044, { pay: { edge: 0.044, edgeSd: 0.03, gain: 0.004, paid: 0.6, need: 0.4 } })]);
+    return [c.kind === 'unsure' && a.kind === 'unsure' && wa.todo[0] === 'Держать USDT' && /11,5/.test(wa.act) && b.kind === 'take' && b.best.strike === 34000 && /34/.test(wb.todo[0]), `${wa.todo.join(' / ')}; ${wb.todo[0]}`];
   });
   await test('2,96 п.п.: «Держать USDT» и «+2,9 %», а не «+3,0 %»', () => {
     const [d, w] = say([fake(0.0296)]);
@@ -788,6 +795,107 @@ export async function run({ ok, section }) {
     const own = T.subscriptionWindow(snap.products, null, snap.now);
     const h8 = snap.products.find((x) => x.duration === '8h');
     return [/36 дней закроется через 15 ч/.test(s.closes) && /8 часов/.test(s.title) && own.at !== Number(h8.subscribeEndAt), s.closes];
+  });
+
+  // ─────────────────────────────────────────────── доработка 2: на b94172f падают все
+  section('Доработка 2');
+  await test('советуемая оферта — первой строкой «Припарковать»', () => {
+    const loose = fake(0.09, { strike: 41000, pay: { edge: 0.09, edgeSd: 0.08, gain: 0.009, paid: 0.6, need: 0.4 } });
+    const sure = fake(0.04, { strike: 34000 });
+    const d = P.decide([loose, sure], { maxP: 0.15 });
+    const html = V.parkHtml({ decision: d, scale: [] }, uiOf());
+    return [d.best === sure && html.indexOf('34\u00a0000') > 0 && html.indexOf('34\u00a0000') < html.indexOf('41\u00a0000'), `взять ${d.best?.strike}`];
+  });
+  await test('первый экран: сроки окупающихся — в пределах порога шанса', () => {
+    const near = fake(0.02, { duration: '1d', strike: 46000, pConv: 0.38, spot: 46762, timing: { yieldDays: 1, tauDays: 1.6, lockDays: 1.6, settle: 2 } });
+    const far = fake(0.01, { spot: 46762 });
+    const g = { decision: P.decide([near, far], { maxP: 0.15 }), scale: [], buy: [near, far] };
+    const x = V.facts(g, uiOf(), { rate: null, histVol: 0.5 })[1];
+    return [x.value === '1 из 1' && /36/.test(x.text) && !/день|1,/.test(x.text), `${x.value}. ${x.text}`];
+  });
+  await test('«Продать»: вывод — по истории, лимитный ордер — только если лучше на всех сроках', () => {
+    const g = frame(snap, { basis: 60000 });
+    const v = frame(snap, { basis: 60000, ui: { vip: true } });
+    const say2 = (z) => /<p class="lead">(.*?)<\/p>/.exec(V.sellHtml({ ...z, basis: null }, uiOf(), snap.spot))[1];
+    const worse = (z) => [...V.sellHtml({ ...z, basis: null }, uiOf(), snap.spot).matchAll(/data-l="Лимит лучше за сделку на"[^>]*>([^<]*)/g)].some((m) => m[1].includes('−'));
+    return [/^По истории/.test(say2(g)) && /лимитный ордер/.test(say2(g)) === !worse(g) && worse(v) && !/лимитный ордер/.test(say2(v)), `${say2(v)}`];
+  });
+  await test('«Продать»: плюс к удержанию объяснён одной строкой', () => {
+    const g = frame(snap, { basis: 47000, ui: { horizon: '365', vip: true }, riskFree: 0.0474 });
+    const plus = g.analyzed.filter((r) => r.vsHold > 0).length;
+    const html = V.sellHtml(g, uiOf({ horizon: '365' }), snap.spot);
+    const shown = [...(g.bestSell.rows ?? []), ...(g.bestSell.wait ?? [])].some((r) => r.vsHold > 0);
+    return [plus > 0 && shown && /растут быстрее фьючерсов/.test(html), `оферт с плюсом ${plus}`];
+  });
+  await test('«к держать BTC» при вписанном росте 20 % — от форварда с этим ростом', () => {
+    // Своя запись для одной сделки: распределение растянуто в lift раз, колл = lift·Call(F, K/lift).
+    const g = frame(snap, { basis: 60000, ui: { cagr: '20' } });
+    const free = frame(snap, { basis: 60000 });
+    const h = new M.History(snap.klines);
+    h.useScenario({ cagr: 0.2, surface: S.buildSurface(snap.options, snap.now), spot: snap.spot, now: snap.now, id: 't2' });
+    const base = h.scenarioPaths(90);
+    const mean = (j) => { let a = 0; for (let p = 0; p < base.paths; p++) a += base.ratio[p * base.width + j]; return a / base.paths; };
+    let worst = 0;
+    const out = [];
+    for (const r of g.analyzed.filter((x) => x.duration === '64d')) {
+      const days = r.timing.tauDays;
+      const j = [...base.times].findIndex((t) => Math.abs(t - days) < 1e-3);
+      const F = mkt.fwd(days / 365);
+      const lift = (mean(j) * snap.spot) / F;
+      const i = (r.apy * r.timing.yieldDays) / 365;
+      const K = r.strike / lift;
+      const under = ((1 + i) * lift * (F - call(F, K, mkt.vol(K, days / 365), teff(days))) - lift * F) / snap.spot;
+      const grow = mean(base.bars) / mean(j);
+      const want = under * grow + r.pExitHorizon * (1 + i) * (r.strike / snap.spot) * (1 + (0.0445 * (90 - days)) / 365 - grow);
+      worst = Math.max(worst, Math.abs(want - r.vsHold));
+      if (r.strike === 47000 || r.strike === 69000) out.push(`${r.strike}: ${pc(r.vsHold, 1)}`);
+    }
+    const was = free.analyzed.find((x) => x.duration === '64d' && x.strike === 47000).vsHold;
+    return [worst < 3e-4 && was > -0.02, `${out.join(', ')}; расхождение до ${(worst * 100).toFixed(3)} п.п.`];
+  });
+  await test('порог роста: ошибка не больше 2 пунктов на всём диапазоне', () => {
+    // Свой поиск — с шагом в пункт тем же прогоном; срез, горизонт 180 дней.
+    const h = new M.History(snap.klines);
+    const surface = S.surfaceAt(S.buildSurface(snap.options, snap.now), snap.now);
+    h.useScenario({ surface, spot: snap.spot, now: snap.now, id: 't3' });
+    const base = h.scenarioPaths(180);
+    const g = frame(snap, { ui: { horizon: '180', amount: '' } });
+    const market = { surface, riskFree: 0.0445, riskFreeBtc: 0.001 };
+    const U = 1 + (0.0445 * 180) / 365;
+    let worst = 0;
+    let n = 0;
+    for (const term of ['36d', '64d', '92d']) {
+      const rows = g.buy.filter((r) => r.duration === term);
+      const ladder = M.laddersFrom(rows, snap.spot, market).get(`${rows[0].productId}|BuyLow`);
+      const it = M.growthBands({ rows, base, ladder, spot: snap.spot, horizonDays: 180, riskFree: 0.0445 });
+      let st = it.next();
+      while (!st.done) st = it.next();
+      const sched = Q.settlementSchedule(rows[0].timing, 180);
+      const first = new Array(rows.length).fill(null);
+      for (let x = -60; x <= 120; x++) M.runProduct({ rows, base, sched, ladder, spot: snap.spot, horizonDays: 180, riskFree: 0.0445, growth: x / 100 }).forEach((r, j) => { if (first[j] == null && r.valueGeo > U) first[j] = x / 100; });
+      rows.forEach((r, j) => {
+        const p = st.value[j].usdtFrom;
+        if (first[j] == null || !Number.isFinite(p)) return;
+        n++;
+        worst = Math.max(worst, p - first[j], first[j] - 0.01 - p);
+      });
+    }
+    return [n > 20 && worst <= 0.02, `порогов ${n}, ошибка до ${(worst * 100).toFixed(1)} п.п.`];
+  });
+  await test('преимущество около нуля: «почти вровень», а не «минус 0,0 п.п.»', () => {
+    const [, w] = say([fake(-0.0003)]);
+    return [!/0,0/.test(w.big + w.act) && /почти вровень с T-bill/.test(w.act), `${w.big}; ${w.act.slice(-60)}`];
+  });
+  await test('шапка не мигает из-за одной истёкшей котировки, но замечает оферту из решения', () => {
+    const [a, b, c] = ['устарела одна', 'устарела советуемая', 'устарела десятая часть'].map((n) => {
+      if (page2[n].error) throw new Error(page2[n].error);
+      return page2[n];
+    });
+    return [a.stream === 'котировки живые' && /устарели 1 из/.test(b.stream) && /устарели/.test(c.stream), `${a.stream}; ${b.stream}; ${c.stream}`];
+  });
+  await test('примечание под «Стратегией» — не больше двух фраз', () => {
+    const t = page2['примечание стратегии'].note;
+    return [t.length > 20 && (t.match(/\.(?: |$)/g) ?? []).length <= 2 && !/−\d+ % в год/.test(t), t];
   });
 }
 

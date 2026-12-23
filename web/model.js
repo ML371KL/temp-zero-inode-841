@@ -397,6 +397,7 @@ export class History {
     const surf = surfaceAt(surface, at);
     const meanLog = new Float64Array(width);
     const meanGross = new Float64Array(width).fill(1);
+    const forwardGross = new Float64Array(width).fill(1);
     const touch = touchTracker(paths);
     for (let j = 1; j <= bars; j++) {
       const T = times[j] / YEAR_DAYS;
@@ -410,7 +411,8 @@ export class History {
       gross /= paths;
       // Без прогноза средняя цена — точно форвард: сетка квантилей обрезает хвосты
       // и сама по себе недобирает 0,1% на 90 днях.
-      const shift = cagr != null ? Math.log(1 + cagr) * T - m : Math.log(forwardAt(surf, spot, T) / spot / gross);
+      forwardGross[j] = forwardAt(surf, spot, T) / spot;
+      const shift = cagr != null ? Math.log(1 + cagr) * T - m : Math.log(forwardGross[j] / gross);
       meanLog[j] = m + shift;
       meanGross[j] = gross * Math.exp(shift);
       for (let k = 0; k < paths; k++) q[k] = Math.exp(q[k] + shift);
@@ -418,7 +420,7 @@ export class History {
       touch.step(ratio, width, j);
       yield;
     }
-    return { ratio, width, paths, bars, times: Float64Array.from(times), smile: true, meanLog, meanGross, touchUp: touch.sorted() };
+    return { ratio, width, paths, bars, times: Float64Array.from(times), smile: true, meanLog, meanGross, forwardGross, touchUp: touch.sorted() };
   }
 
   varPaths(best, { closes, lr, mean, barYears, curve, cagr }) {
@@ -1222,18 +1224,39 @@ export function laddersFrom(rows, spot, market = null) {
     const m = Float64Array.from(list, (r) => r.strike / spot);
     const apy = Float64Array.from(list, (r) => r.apy);
     const memo = new Map();
-    const cycle = (cycleDays, accrualDays) => {
-      const id = `${cycleDays.toFixed(4)}|${accrualDays.toFixed(4)}`;
+    const cycle = (cycleDays, accrualDays, lift = 1) => {
+      const id = `${cycleDays.toFixed(4)}|${accrualDays.toFixed(4)}|${lift.toFixed(6)}`;
       let hit = memo.get(id);
-      if (!hit) memo.set(id, (hit = repriced({ list, m, apy, buy, spot, market, cycleDays, accrualDays })));
+      if (!hit) memo.set(id, (hit = repriced({ list, m, apy, buy, spot, market, cycleDays, accrualDays, lift })));
       return hit;
     };
-    out.set(key, { m, apy, buy, cycleGain: (c, a) => cycle(c, a).gain, cycleUnder: (c, a) => cycle(c, a).under });
+    out.set(key, {
+      m,
+      apy,
+      buy,
+      cycleGain: (c, a) => cycle(c, a).gain,
+      cycleUnder: (c, a, lift) => cycle(c, a, lift).under,
+      // Недоплата первой сделки Sell High, в долях сегодняшней цены: по цене её
+      // собственного колла, а при вписанном росте — колла при этом росте.
+      firstUnder: (r, gain, lift) => {
+        const flat = Math.abs(lift - 1) < 1e-9 || !market?.surface;
+        const T = r.timing.tauDays / YEAR_DAYS;
+        const K = r.strike / lift;
+        const price = flat ? r.optionPrice : lift * black76Call(r.forward, K, volAt(market.surface, spot, K, T), twapEffectiveT(T));
+        const F = flat ? r.forward : r.forward * lift;
+        return ((1 + gain) * (F - price) - F) / spot;
+      },
+    });
   }
   return out;
 }
 
-function repriced({ list, m, apy, buy, spot, market, cycleDays, accrualDays }) {
+/**
+ * lift — во сколько раз средняя цена за цикл растёт быстрее форварда: 1 без прогноза,
+ * при вписанном росте — по нему. Распределение растягивается целиком, поэтому колл
+ * стоит lift·Call(f, m/lift) с волатильностью страйка m/lift.
+ */
+function repriced({ list, m, apy, buy, spot, market, cycleDays, accrualDays, lift = 1 }) {
   const gain = new Float64Array(m.length);
   // Sell High: сколько за цикл не доплачено против цены колла, в долях цены начала цикла.
   const under = buy ? null : new Float64Array(m.length);
@@ -1254,7 +1277,11 @@ function repriced({ list, m, apy, buy, spot, market, cycleDays, accrualDays }) {
       const den = df - price;
       if (den > 0) gain[j] = 1 / den - 1;
     }
-    if (under) under[j] = atm > 0 && r.sigmaAtm > 0 && r.sigma > 0 ? (1 + gain[j]) * (f - black76Call(f, m[j], r.sigma * (atm / r.sigmaAtm), Teff)) - f : NaN;
+    if (under) {
+      const k = m[j] / lift;
+      const own = lift === 1 || !surface ? r.sigma : volAt(surface, spot, spot * k, r.timing.tauDays / YEAR_DAYS);
+      under[j] = atm > 0 && r.sigmaAtm > 0 && own > 0 ? lift * ((1 + gain[j]) * (f - black76Call(f, k, own * (atm / r.sigmaAtm), Teff)) - f) : NaN;
+    }
   }
   return { gain, under };
 }
@@ -1358,6 +1385,17 @@ export function runProduct({ rows, base, sched, ladder, spot, horizonDays, riskF
   const toEnd = new Float64Array(n);
   for (let k = 0; k < n; k++) toEnd[k] = base.meanGross ? base.meanGross[bars] / base.meanGross[bar[k]] : 1;
 
+  // Во сколько раз средняя цена за цикл k опережает форвард: рост, вписанный руками.
+  const lifts = new Float64Array(n).fill(1);
+  if (base.forwardGross) {
+    for (let k = 0, prev = 1; k < n; k++) {
+      const now = base.meanGross[bar[k]] / base.forwardGross[bar[k]];
+      const x = now / prev;
+      lifts[k] = Math.abs(x - 1) < 1e-9 ? 1 : x;
+      prev = now;
+    }
+  }
+
   // Лестница в координатах цены прошлого сеттлмента x = S/S₀: удаление
   // m = K/S = target/x, поэтому границы m_j переходят в xs_j = target/m_j
   // (по убыванию). Две проверки отсекают «за краем» и «ближе края», и только
@@ -1371,7 +1409,7 @@ export function runProduct({ rows, base, sched, ladder, spot, horizonDays, riskF
   const slopes = new Array(n);
   const unders = new Array(n);
   for (let k = 1; k < n && nl; k++) {
-    unders[k] = ladder.cycleUnder?.(sched.cycle[k], sched.accrual[k]) ?? null;
+    unders[k] = ladder.cycleUnder?.(sched.cycle[k], sched.accrual[k], lifts[k]) ?? null;
     const la = ladder.cycleGain ? ladder.cycleGain(sched.cycle[k], sched.accrual[k]) : ladder.apy.map((a) => a * accr[k]);
     if (k > 1 && gains[k - 1] === la) slopes[k] = slopes[k - 1];
     else {
@@ -1409,8 +1447,7 @@ export function runProduct({ rows, base, sched, ladder, spot, horizonDays, riskF
       hits: 0,
       acc: 0,
       accExitG: 0,
-      // Недоплата первой сделки — по цене её собственного опциона.
-      under0: ((1 + row.apy * accr[0]) * (row.forward - row.optionPrice) - row.forward) / spot,
+      under0: !buy && ladder?.firstUnder ? ladder.firstUnder(row, row.apy * accr[0], lifts[0]) : NaN,
       accHold: 0,
       accDays: 0,
     };
@@ -2559,8 +2596,11 @@ export function computeStrategy({ rows, history, spot, horizonDays, riskFree = 0
 
 // ───────────────────────── при каком росте BTC стратегия лучше USDT и смеси
 
-/** Росты BTC, на которых сравниваются стратегия, USDT и смесь (в год). */
-export const GROWTH_GRID = [-0.6, -0.5, -0.4, -0.3, -0.2, -0.1, 0, 0.1, 0.2, 0.3, 0.4, 0.6, 0.8, 1.2];
+/**
+ * Росты BTC, на которых сравниваются стратегия, USDT и смесь (в год): от −60 до +120%
+ * через 2 пункта. С шагом 20–40 граница ошибалась до 13 пунктов.
+ */
+export const GROWTH_GRID = Array.from({ length: 91 }, (_, j) => (2 * j - 60) / 100);
 
 /** Среднее худших level значений набора. */
 function worstMean(values, level = STRESS_LEVEL) {

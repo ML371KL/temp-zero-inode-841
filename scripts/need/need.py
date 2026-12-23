@@ -25,6 +25,10 @@ BASIS = 0.05      # базис форварда к споту, годовых
 ENTRY_HOUR = 14   # час входа, UTC
 MIN_EVENTS = 5    # меньше независимых конвертаций — оценка ступени ненадёжна
 FIRST, LAST = dt.date(2021, 7, 20), dt.date(2026, 12, 22)
+SPLIT = dt.date(2024, 12, 1)   # с этого дня есть настоящие улыбки каждого дня
+MIN_DAYS = 20         # меньше дней — отношение платы ненадёжно
+MAX_RATIO_SD = .10    # погрешность отношения больше — тоже
+MAX_NOISE = .5
 
 P = [.025, .05, .10, .15, .25, .40, .50]
 # имя срока, границы срока подгонок в сутках, опорный срок регрессии, длина блока бутстрапа (наблюдений)
@@ -57,6 +61,11 @@ def expiry(name, d):
     return min((last_friday(y, m) for y, m in months), key=lambda e: abs((e - d).days - target))
 
 
+def read(name):
+    with gzip.open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), 'rt') as fh:
+        return [(r['day'], float(r['T']), float(r['a']), float(r['b']), float(r['c'])) for r in csv.DictReader(fh)]
+
+
 def load(folder):
     h = json.load(open(os.path.join(folder, 'h1.json')))
     dv = {dt.datetime.fromtimestamp(r[0] / 1000, dt.timezone.utc).strftime('%Y-%m-%d'): r[1] / 100
@@ -65,9 +74,10 @@ def load(folder):
     if os.path.exists(p):
         fits = [(f[0], float(f[2]), float(f[3]), float(f[4]), float(f[5])) for f in pickle.load(open(p, 'rb'))]   # день, T, σ у денег, наклон, кривизна
     else:
-        with gzip.open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fits.csv.gz'), 'rt') as fh:
-            fits = [(r['day'], float(r['T']), float(r['a']), float(r['b']), float(r['c'])) for r in csv.DictReader(fh)]
-    return h, dv, fits
+        fits = read('fits.csv.gz')
+    # Улыбки первых чисел месяцев 08.2021–11.2024 — по открытым выборкам сделок Tardis (README).
+    old = read('fits_2021_2024.csv.gz')
+    return h, dv, fits, [x for x in old if x[0] < SPLIT.isoformat()]
 
 
 class Prices:
@@ -162,7 +172,7 @@ def episodes(hit, t0, t1):
     return n
 
 
-def outcome(p, T, S0, ST, a, b, c, call, basis):
+def outcome(p, T, S0, ST, a, b, c, call, basis, price_only=False):
     """Сделка с шансом p на улыбке (a, b, c). Итог при доле платы s, годовых: A + s·B, где A — потеря, B — плата за риск."""
     F = S0 * np.exp(basis * T)
     L = T * 365 + 20 / 1440
@@ -176,84 +186,86 @@ def outcome(p, T, S0, ST, a, b, c, call, basis):
         i0 = np.exp(RF * L / 365) - 1
         fair = 1 / (np.exp(-RF * L / 365) - price / K) - 1
         keep, hold, hit = np.minimum(1, ST / K), 1 + i0, ST <= K
+    if price_only:
+        keep = 1.
     # Итог: (1 + i0 + s·(fair − i0))·keep − hold.
     return ((1 + i0) * keep - hold) / L * 365, (fair - i0) * keep / L * 365, hit, K
 
 
-def common(px, dv, fits, model, lo, hi, ref):
-    """Сделки общего отрезка (12.2024–12.2026): настоящая улыбка дня и модельная σ того же дня."""
-    out = []
-    for day, T, a, b, c in fits:
-        if not lo <= T * 365 < hi or day not in dv:
-            continue
-        t0 = utc(dt.date.fromisoformat(day), ENTRY_HOUR)
-        t1 = round((t0 + T * YEAR) / HOUR) * HOUR
-        S0, ST = px.at(t0), px.at(t1)
-        if S0 and ST:
-            out.append((T, S0, ST, a, b, c * a, dv[day] * math.exp(model[0] @ np.array(features(px, dv, day, t0, T, ref))), t0, t1))
-    return np.array(out).T
+def premium_ratio(px, dv, model, fits, call, lo, hi, ref, basis, boots=1000):
+    """Плата за риск по настоящим улыбкам, делённая на плату по модели, — на одних и тех же днях и датах расчёта.
 
-
-def level(deals, model, call, block, boots, basis, pick=None):
-    """Поправка таблицы на настоящие улыбки: «нужно» по ним, делённое на «нужно» по модели, на одних и тех же сделках.
-
-    Модель даёт σ «обычного» дня, а в дни событий опционы дороже и цена ходит дальше: средняя плата за риск по
-    модели занижена (kb), средняя потеря завышена (ka) — страйк в такие дни стоит слишком близко. Поправка — ka/kb.
-    Где на общем отрезке меньше MIN_EVENTS независимых конвертаций, она берётся с соседней, более рискованной
-    ступени; нет и там — поправки нет.
+    Возвращает по сетке P: (отношение, его погрешность в долях, дней). Погрешность — отбор дней с возвратом.
     """
-    T, S0, ST, a, b, c, am, t0, t1 = deals if pick is None else deals[:, pick]
-    day = ((t0 - t0.min()) / DAY).astype(int)
-    nd = day.max() + 1
-    rng = np.random.default_rng(841)
-    idx = (rng.integers(0, nd, (boots, max(1, nd // block)))[:, :, None] + np.arange(block)) % nd
-    res = []
+    d = []
+    for day, T, a, b, c in fits:
+        if lo <= T * 365 < hi and day in dv:
+            t0 = utc(dt.date.fromisoformat(day), ENTRY_HOUR)
+            S0 = px.at(t0)
+            if S0:
+                d.append((T, S0, a, b, c * a, dv[day] * math.exp(model[0] @ np.array(features(px, dv, day, t0, T, ref))), dt.date.fromisoformat(day).toordinal()))
+    if not d:
+        return [(1., math.inf, 0)] * len(P)
+    T, S0, a, b, c, am, day = np.array(d).T
+    _, day = np.unique(day, return_inverse=True)
+    n = day.max() + 1
+    idx = np.random.default_rng(841).integers(0, n, (boots, n))
+    out = []
     for p in P:
-        Ar, Br, hit, _ = outcome(p, T, S0, ST, a, b, c, call, basis)
-        Am, Bm, *_ = outcome(p, T, S0, ST, am, model[1], model[2], call, basis)
-        x = dict(p=p, events=episodes(hit, t0, t1), real=-Ar.sum() / Br.sum(), model=-Am.sum() / Bm.sum(), k=1., sd=0.)
-        if x['events'] >= MIN_EVENTS:
-            by = [np.bincount(day, v, nd)[idx].sum(axis=(1, 2)) for v in (Ar, Br, Am, Bm)]
-            with np.errstate(all='ignore'):
-                q = by[0] / by[2] * by[3] / by[1]
-            x.update(ka=Ar.sum() / Am.sum(), kb=Br.sum() / Bm.sum(), k=x['real'] / x['model'], sd=float(np.std(np.log(q[q > 0]))))
-        res.append(x)
-    for j in range(len(P) - 2, -1, -1):
-        if res[j]['events'] < MIN_EVENTS:
-            res[j]['k'], res[j]['sd'] = res[j + 1]['k'], res[j + 1]['sd']
-    return res
+        # Плата — цена опциона, от хода цены BTC после покупки не зависит: ST = S0.
+        r, m = (np.bincount(day, outcome(p, T, S0, S0, *x, call, basis, True)[1], n) for x in ((a, b, c), (am, model[1], model[2])))
+        out.append((r.sum() / m.sum(), float(np.std(r[idx].sum(1) / m[idx].sum(1)) / (r.sum() / m.sum())), n))
+    return out
 
 
-def table(px, dv, fits, call, boots, basis=BASIS):
+def table(px, dv, fits, old, call, boots, basis=BASIS):
+    """«Нужно» по одной сделке в день. День с настоящей улыбкой на эту дату расчёта (с 12.2024) считается по ней;
+    остальные — по модели, у которой плата приведена к настоящим улыбкам своих лет (premium_ratio), а потеря — как есть."""
     rng = np.random.default_rng(841)
+    real = {(day, round((utc(dt.date.fromisoformat(day), ENTRY_HOUR) + T * YEAR) / HOUR)): (a, b, c * a) for day, T, a, b, c in fits}
     res = []
     for name, lo, hi, ref, block in TENORS:
         model = smile_model(px, dv, fits, lo, hi, ref)
-        deals = common(px, dv, fits, model, lo, hi, ref)
-        fix = level(deals, model, call, block, boots, basis)
         a, T, S0, ST, t0, t1 = sample(px, dv, model, name, ref)
-        b, c = model[1], model[2]
-        row = dict(name=name, T=float(np.median(T) * 365), n=len(T), fits=model[3], err=model[4], cells=[])
         n = len(T)
-        k = max(1, n // block)
-        idx = (rng.integers(0, n, (boots, k))[:, :, None] + np.arange(block)) % n
-        noise = rng.standard_normal(boots)
-        for p, f in zip(P, fix):
+        plain = a
+        own = [real.get((dt.datetime.fromtimestamp(x / 1000, dt.timezone.utc).strftime('%Y-%m-%d'), round(y / HOUR))) for x, y in zip(t0, t1)]
+        seen = np.array([x is not None for x in own])
+        late = t0 >= utc(SPLIT)
+        a, b, c = np.array([x or (s, model[1], model[2]) for x, s in zip(own, a)]).T
+        ratios = [premium_ratio(px, dv, model, x, call, lo, hi, ref, basis) for x in (old, fits)]
+        row = dict(name=name, T=float(np.median(T) * 365), n=n, fits=model[3], err=model[4], seen=int(seen.sum()), late=int(late.sum()), cells=[])
+        idx = (rng.integers(0, n, (boots, max(1, n // block)))[:, :, None] + np.arange(block)) % n
+        noise = rng.standard_normal((2, boots))
+        parts = [~seen & ~late, ~seen & late]
+        for j, p in enumerate(P):
             A, B, hit, K = outcome(p, T, S0, ST, a, b, c, call, basis)
-            need = -A.mean() / B.mean() * f['k']
-            bs = -A[idx].mean(axis=(1, 2)) / B[idx].mean(axis=(1, 2))
-            # Погрешность поправки — отдельный источник: она оценена на двух годах.
-            bs = np.sort(bs * f['k'] * np.exp(f['sd'] * noise))
-            row['cells'].append(dict(p=p, need=need, lo=float(np.quantile(bs, .05)), hi=float(np.quantile(bs, .95)), sd=float(bs.std()), fix=f,
-                                     fact=float(hit.mean()), events=episodes(hit, t0, t1), market=float(A.mean() + B.mean()), pay=float(B.mean()), m=float(np.median(K / S0 - 1))))
+            # Случаи — меньшее из двух счётов, по улыбкам и по модели: на грани пяти доля прыгала бы вдвое.
+            events = min(episodes(x, t0, t1) for x in (hit, outcome(p, T, S0, ST, plain, model[1], model[2], call, basis)[2]))
+            k = [x[j] for x in ratios]
+            sumB = [B[m].sum() for m in parts]
+            total = lambda ks: -A.sum() / (B[seen].sum() + ks[0] * sumB[0] + ks[1] * sumB[1])
+            use = [x[0] for x in k]
+            # Мало дней или отношение неточное — берётся более строгое из двух: с поправкой и без неё.
+            weak = k[0][2] < MIN_DAYS or k[0][1] > MAX_RATIO_SD
+            if weak and total(use) < total([1, use[1]]):
+                use[0] = 1.
+            sd = [min(x[1], MAX_NOISE) for x in k]
+            Ab = A[idx].sum(axis=(1, 2))
+            Bb = (B * seen)[idx].sum(axis=(1, 2)) + sum((B * m)[idx].sum(axis=(1, 2)) * u * np.exp(e * z) for m, u, e, z in zip(parts, use, sd, noise))
+            bs = np.sort(-Ab / Bb)
+            late_ = lambda m: float(-A[m].sum() / B[m].sum())
+            row['cells'].append(dict(p=p, need=float(total(use)), lo=float(np.quantile(bs, .05)), hi=float(np.quantile(bs, .95)), sd=float(bs.std()), ratio=k, use=use, weak=weak,
+                                     plain=float(total([1, 1])), real=late_(seen), before=float(-A[~late].sum() / (B[~late].sum() * use[0])),
+                                     fact=float(hit.mean()), events=events, m=float(np.median(K / S0 - 1))))
         # Мало независимых случаев — своей оценки нет: берётся доля с соседней, более
         # рискованной ступени, если она выше. Иначе «почти не бывало» читалось бы как «бесплатно».
-        for c in row['cells']:
-            c['raw'] = c['need']
+        for x in row['cells']:
+            x['raw'] = x['need']
         for j in range(len(P) - 2, -1, -1):
-            c, up = row['cells'][j], row['cells'][j + 1]
-            if c['events'] < MIN_EVENTS and up['need'] > c['need']:
-                c['need'], c['sd'] = up['need'], max(c['sd'], up['sd'])
+            x, up = row['cells'][j], row['cells'][j + 1]
+            if x['events'] < MIN_EVENTS and up['need'] > x['need']:
+                x['need'], x['sd'] = up['need'], max(x['sd'], up['sd'])
         res.append(row)
     return res
 
@@ -267,35 +279,12 @@ def show(title, t):
 
 
 def show_level(title, t):
-    """Общий отрезок: «нужно» по настоящим улыбкам, по модели и после поправки; сама поправка (из неё потеря и плата)."""
+    """Из чего сложилось: плата «по улыбкам / по модели» до 12.2024 и «нужно» по отрезкам."""
     print(f'\n{title}')
-    worst = 0
     for r in t:
-        s = []
-        for c in r['cells']:
-            f = c['fix']
-            err = (f['model'] * f['k'] - f['real']) * 100
-            own = f['events'] >= MIN_EVENTS
-            worst = max(worst, abs(err))
-            s.append(f"P {f['p']*100:g}%: {f['real']*100:.0f} / {f['model']*100:.0f} → {f['model']*f['k']*100:.0f} (×{f['k']:.2f}±{f['k']*f['sd']:.2f}" + (f" = {f['ka']:.2f}/{f['kb']:.2f}" if own else ', соседняя') + f", случаев {f['events']})" + ('  !' if abs(err) > 5 else ''))
-        print(f"{r['name']:4} " + ' | '.join(s))
-    print(f'наибольшее расхождение {worst:.0f} п.')
-
-
-def cross(px, dv, fits, call, basis=BASIS):
-    """Проверка вне выборки: поправка — с одних кварталов, сверка — на других (по очереди). Ошибки «нужно», пункты."""
-    for name, lo, hi, ref, block in TENORS:
-        model = smile_model(px, dv, fits, lo, hi, ref)
-        deals = common(px, dv, fits, model, lo, hi, ref)
-        half = ((deals[7] - deals[7].min()) / DAY // 91) % 2
-        e = np.zeros((2, 3, len(P)))
-        for g in (0, 1):
-            f, o = (level(deals, model, call, block, 50, basis, half == x) for x in (g, 1 - g))
-            for j in range(len(P)):
-                kb = f[j].get('kb', 1)
-                e[g, :, j] = [(o[j]['model'] * k - o[j]['real']) * 100 for k in (1, 1 / kb, f[j]['k'])]
-        e = np.sqrt((e ** 2).mean(axis=0))
-        print(f'{name:4} ' + ' | '.join(f'P {p*100:g}%: {e[0, j]:.0f} → {e[1, j]:.0f} → {e[2, j]:.0f}' for j, p in enumerate(P)))
+        print(f"{r['name']:4} дней с настоящей улыбкой {r['seen']} из {r['late']} после 12.2024 | " + ' | '.join(
+            f"P {c['p']*100:g}%: плата ×{c['ratio'][0][0]:.2f}±{c['ratio'][0][1]*100:.0f}% ({c['ratio'][0][2]} дн.{', мало' if c['weak'] else ''}, взято {c['use'][0]:.2f}); "
+            f"до {c['before']*100:.0f}, после {c['real']*100:.0f}, без поправки {c['plain']*100:.0f}" for c in r['cells']))
 
 
 def js(buy, sell, h):
@@ -316,7 +305,8 @@ def js(buy, sell, h):
 //   сделок, где конвертация случилась, events — сколько раз она случалась
 //   независимо. Меньше пяти случаев — берётся доля соседней, более рискованной
 //   ступени, если она выше.
-// Уровень приведён к настоящим улыбкам 12.2024–12.2026 (README, «Поправка»).
+// С 12.2024 — по настоящим улыбкам каждого дня, раньше — модель по DVOL, плата
+// приведена к улыбкам первых чисел месяцев (README, «Откуда уровень»).
 
 export const NEED = {{
   from: '{FIRST.isoformat()}',
@@ -335,18 +325,14 @@ if __name__ == '__main__':
     ap.add_argument('--boot', type=int, default=1000)
     ap.add_argument('--basis', type=float, default=BASIS)
     o = ap.parse_args()
-    h, dv, fits = load(o.data)
+    h, dv, fits, old = load(o.data)
     px = Prices(h)
-    buy = table(px, dv, fits, False, o.boot, o.basis)
-    sell = table(px, dv, fits, True, o.boot, o.basis)
+    buy = table(px, dv, fits, old, False, o.boot, o.basis)
+    sell = table(px, dv, fits, old, True, o.boot, o.basis)
     show('BUY LOW: доля платы, при которой сделки вышли в ноль к T-bill', buy)
     show('SELL HIGH: доля платы, при которой сделки вышли в ноль к удержанию BTC', sell)
-    show_level('Поправка на настоящие улыбки, BUY LOW (12.2024–12.2026): по улыбкам / по модели → после поправки', buy)
-    show_level('Поправка на настоящие улыбки, SELL HIGH', sell)
-    print('\nВне выборки, ошибка «нужно» в пунктах: без поправки → только плата → плата и потеря')
-    for call in (False, True):
-        print('SELL HIGH' if call else 'BUY LOW')
-        cross(px, dv, fits, call, o.basis)
+    show_level('Из чего сложилось, BUY LOW', buy)
+    show_level('Из чего сложилось, SELL HIGH', sell)
     if o.out:
         open(o.out, 'w').write(js(buy, sell, h))
         print('записано', o.out)

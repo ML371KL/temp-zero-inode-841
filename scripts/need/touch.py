@@ -23,7 +23,7 @@ def touch_ratio(S, K, s, T, mu_b, call):
 ap = argparse.ArgumentParser()
 ap.add_argument('--data', required=True)
 o = ap.parse_args()
-h, dv, fits = load(o.data)
+h, dv, fits, _ = load(o.data)
 px = Prices(h)
 for call in (False, True):
     print('\nпродажа сверху' if call else 'покупка снизу', '— сделок; для каждой P: расчёт за страйком факт · касание: формула / факт, %')
