@@ -222,3 +222,5 @@ tr.dim td * { color: inherit; font-weight: 400; }
   .ct td:last-child { grid-row: 1; grid-column: 2; }
   .ct td[data-l]::before { content: attr(data-l); display: block; font-size: 12.5px; font-weight: 400; color: var(--soft); }
 }
+/* Срок со страйком и пара «платят / нужно» не рвутся на две строки. */
+.nw, .ct td b { white-space: nowrap; }

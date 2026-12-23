@@ -31,15 +31,16 @@ function onSum(r) {
   return `${r.size?.example ? 'На каждые' : 'На'} ${fmtUsd(r.sum)}${NB}USDT`;
 }
 
-/** Самый длинный срок, до которого включительно не окупается ничего. */
+/**
+ * Какие сроки не брать — словами. Если не окупаются все короткие подряд — «до 8 дней»,
+ * иначе сроки перечисляются. Не окупается ничего или нечего назвать — пусто.
+ */
 export function deadTerms(scale) {
-  let last = null;
-  for (const g of scale) {
-    if (g.long) break;
-    if (g.row?.pay.edge > 0) break;
-    last = g;
-  }
-  return last && scale.some((g) => g.row?.pay.edge > 0) ? last : null;
+  const known = scale.filter((g) => g.row);
+  const dead = known.filter((g) => !(g.row.pay.edge > 0));
+  if (!dead.length || dead.length === known.length) return '';
+  const run = known.findIndex((g) => g.row.pay.edge > 0) === dead.length;
+  return run ? `до ${genitive(dead[dead.length - 1].duration)}` : termList(dead.map((g) => g.duration));
 }
 
 /**
@@ -105,7 +106,7 @@ export function decisionWords(frame, ui) {
       todo: ['Держать USDT', 'Сделка почти ничего не добавит'],
       act:
         `${onSum(best)} выходит около ${fmtMoney(best.money.gain)} за ${termName(best.duration)} при шансе ${fmtPct(best.pConv, 0)} получить BTC по${NB}${fmtUsd(best.strike)}. ` +
-        (dead ? `Сроки до ${genitive(dead.duration)} не брать: платят меньше, чем стоит риск.` : `Погрешность оценки ±${pp(best.pay.edgeSd)} годовых.`),
+        (dead ? `Сроки ${dead} не брать: платят меньше, чем стоит риск.` : `Погрешность оценки ±${pp(best.pay.edgeSd)} годовых.`),
     };
   }
   // Ничего не прошло: не окупается вовсе или не подходит по порогу и сумме.
@@ -186,7 +187,7 @@ export function facts(frame, ui, { rate, histVol }) {
     {
       name: 'Окупаются',
       value: d.state === 'wait' ? '—' : `${pays.length} из ${counted.length}`,
-      text: d.state === 'wait' ? (d.counted === 0 && !frame.missing ? 'Оценки для этих сроков нет.' : 'Считать пока не из чего.') : pays.length ? `Только ${termList(terms)}.` : 'Ни на одном сроке.',
+      text: d.state === 'wait' ? (d.counted === 0 && !frame.missing ? 'Оценки для этих сроков нет.' : 'Считать пока не из чего.') : pays.length ? `Только ${termList(terms)}. С шансом до ${fmtLimit(ui.maxP ?? 1)} — ${pays.filter((r) => r.pConv <= (ui.maxP ?? 1)).length}.` : 'Ни на одном сроке.',
     },
     {
       name: 'Ждут от BTC',
@@ -218,7 +219,7 @@ export function cardTable(columns, rows, { attrs = () => '' } = {}) {
   return `<div class="tw"><table class="ct"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
 }
 
-const paidOf = (r) => (r.pay?.need == null ? '—' : `${fmtPct(r.pay.paid, 0)} / ${fmtPct(r.pay.need, 0)}`);
+const paidOf = (r) => (r.pay?.need == null ? '—' : `<span class="nw">${fmtPct(r.pay.paid, 0)} / ${fmtPct(r.pay.need, 0)}</span>`);
 const tone = (x) => (x > 0 ? 'pos' : x < 0 ? 'neg' : '');
 
 // ─────────────────────────────────────────────── задача 1: припарковать USDT
@@ -371,6 +372,7 @@ export function sellHtml(frame, ui, spot, { historyFailed = false } = {}) {
   if (frame.noHistory) {
     return `${lead}<p class="note">${historyFailed ? 'История цен не загрузилась: шанс и итог за горизонт посчитать не по чему. Повтор через минуту.' : 'История цен ещё загружается, без неё шанс и итог за горизонт не посчитать.'}</p>`;
   }
+  if (frame.noPaths) return `${lead}<p class="note">Цены опционов пришли не на все сроки: шанс и итог за горизонт посчитать не по чему.</p>`;
   if (!frame.ready) return `${lead}<p class="note">Считаются траектории…</p>`;
   const qty = (rows) => `${fmtBtc(rows[0].sum, 4).replace(/,?0+$/, '')}${NB}BTC`;
   const note = (rows) =>
@@ -392,7 +394,7 @@ export function sellHtml(frame, ui, spot, { historyFailed = false } = {}) {
       { name: 'У лимитного ордера', cell: (r) => fmtPct(r.pTouchHorizon, 0) },
       { name: 'Ждать, не дольше горизонта', short: 'Ждать', cell: (r) => waitSpan(r.expExitDays) },
       { name: 'Процент за сделку', cell: (r) => fmtMoney(r.money.interest * spot) },
-      { name: 'Лимит выгоднее на, за сделку', cell: (r) => fmtMoney(r.vs?.money, true), cls: (r) => tone(r.vs?.money) },
+      { name: 'Лимит лучше за сделку на', cell: (r) => fmtMoney(r.vs?.money, true), cls: (r) => tone(r.vs?.money) },
       { name: 'Платят / нужно', cell: paidOf },
       holdColumn,
     ];

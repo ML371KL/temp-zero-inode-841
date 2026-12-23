@@ -645,11 +645,15 @@ console.log('\n── 7. Отбор в блок «Оптимальные Buy Low
       const priced = onFront.filter((r) => Number.isFinite(r.pay?.edge));
       if (priced.length) {
         const top = priced.reduce((a, b) => (b.pay.edge > a.pay.edge ? b : a));
+        // «Ближе всех» — утверждение обо всём рынке: ярлык есть тогда и только тогда,
+        // когда ближе нет ни одной пригодной оферты.
+        const closer = buy.filter((r) => !r.quoteStale && !r.optionsStale && !r.noQuotes && !r.laddered && r.pay?.edge > top.pay.edge).length;
         const tag = top.pay.edge > 0 ? 'наибольшее преимущество' : 'ближе всех к окупаемости';
+        const want = top.pay.edge > 0 || closer === 0;
         ok(
-          `порог ${pc(maxP, 0)}: ярлык «${tag}» — у лучшей по «платят − нужно»`,
-          best.includes(top) && (top.bestTag ?? '').includes(tag),
-          `${top.duration}/${top.strike} ${pc(top.pay.edge)}`,
+          `порог ${pc(maxP, 0)}: ярлык «${tag}» — ${want ? 'у лучшей по «платят − нужно»' : 'не ставится, есть оферты ближе'}`,
+          best.includes(top) && best.some((r) => (r.bestTag ?? '').includes(tag)) === want && (!want || top.bestTag.includes(tag)),
+          `${top.duration}/${top.strike} ${pc(top.pay.edge)}, ближе ${closer}`,
         );
       }
       // Главная регрессия, ради которой блок и переделан: шесть карточек

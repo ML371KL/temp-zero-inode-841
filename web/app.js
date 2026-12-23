@@ -867,9 +867,11 @@ function renderStrategy(frame) {
       note.push(
         state.scenarioInfo?.typed
           ? `Рост BTC ${line} в год задан вами: это рост центральной линии, средняя цена при таком разбросе растёт быстрее.`
-          : 'Без прогноза: средняя цена BTC как в опционах. Типичный исход ниже среднего, потому что среднее держат редкие большие росты.',
+          : 'Без прогноза: средняя цена BTC как в опционах.',
       );
-      if (rows.length) note.push(`«При росте BTC» в карточках — рост центральной линии${state.scenarioInfo?.typed ? '' : `, без прогноза она ${line} в год`}.`);
+      if (rows.length && !state.scenarioInfo?.typed) {
+        note.push(`«При росте BTC» в карточках — рост центральной линии, как в настройках. Без прогноза она ${line} в год при средней цене ${fmtSigned(s.btcAnnual, 1)}: глубокие падения тянут её вниз сильнее, чем такие же росты — вверх.`);
+      }
     }
     if (s.skipped.length) note.push(`Не участвуют, расчёт позже горизонта: ${listWords(s.skipped.map((x) => termName(x.duration)))}.`);
     if (s.scenario) note.push(`Траекторий ${fmtUsd(s.scenario.paths)}, независимых отрезков истории — около ${Math.round(s.scenario.independent)}.`);
@@ -939,7 +941,7 @@ function renderState(frame) {
   const { stale, total, options } = frame.freshness;
   const age = state.lastOptionsAt ? Math.round((clock.now() - state.lastOptionsAt) / 60_000) : null;
   const lines = [];
-  if (frame.bare?.length) lines.push(`Нет цен опционов для сроков: ${frame.bare.map(termName).join(', ')}.`);
+  if (frame.bare?.length && !options) lines.push(`Нет цен опционов для сроков: ${frame.bare.map(termName).join(', ')}.`);
   if (options) lines.push(`Опционы устарели: ${age == null ? 'снимка нет' : `снимок ${age} мин назад`}, порог ${OPTIONS_MAX_AGE_MS / 60_000} мин. Советы приостановлены.`);
   if (stale) lines.push(stale >= total ? 'Устарели все котировки, советы приостановлены.' : `Устарели ${stale} котировок из ${total}, в советы они не идут.`);
   if (state.rate?.warn) lines.push(`${state.rate.label}: ${state.rate.warn}.`);

@@ -198,7 +198,8 @@ export function decide(rows, { maxP = 1, missing = '', weakRate = false } = {}) 
   if (!counted.length) return wait(live.every((r) => r.pay?.why === 'срок') ? 'мало истории для этих сроков' : 'нет оценки для этих оферт');
   const fair = counted.filter((r) => !r.laddered);
   const pays = fair.filter((r) => r.pay.edge > 0 && !r.belowAlt);
-  const list = dropTwins(pays.filter((r) => !adviceBlock(r, maxP))).sort((a, b) => b.pay.edge - a.pay.edge);
+  const fit = pays.filter((r) => !adviceBlock(r, maxP));
+  const list = dropTwins(fit).sort((a, b) => b.pay.edge - a.pay.edge);
   const take = list.find((r) => worthTaking(r.pay)) ?? null;
   if (take && weakRate) return wait('неизвестна ставка T-bill', { weak: take, counted: counted.length });
   const best = take ?? list[0] ?? null;
@@ -216,7 +217,7 @@ export function decide(rows, { maxP = 1, missing = '', weakRate = false } = {}) 
     // Окупающиеся, которые отсёк шанс и отсёк лимит, — чтобы это назвать.
     overP: pays.filter((r) => !(r.pConv <= maxP)).length,
     overCap: pays.filter((r) => r.pConv <= maxP && r.fits === false).length,
-    usable: list.length,
+    usable: fit.length,
     // Живые сроки, для которых истории мало: «на всех сроках» — не про них.
     long: live.some((r) => r.pay?.why === 'срок'),
   };

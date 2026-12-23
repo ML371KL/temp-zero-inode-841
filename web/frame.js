@@ -321,7 +321,9 @@ export function computeFrame(fs, inp) {
   const need = [];
   // Без цен опционов траекторий нет: ряд «как было» — это прогноз роста и разброса
   // из прошлого, и числа по нему стояли бы рядом с прочерками как настоящие.
-  const layered = Boolean(inp.history && ctx.surface && inp.spot > 0 && inp.paths !== false);
+  // То же, если снимок опционов оборван: дальние даты пришлось бы тянуть с ближних.
+  const torn = [...allBuy, ...allSell].some((r) => r.noQuotes && r.timing.tauDays <= NEED_MAX_DAYS);
+  const layered = Boolean(inp.history && ctx.surface && !torn && inp.spot > 0 && inp.paths !== false);
   const sells = Boolean(basis || inp.sells);
   if (layered) {
     const wanted = [{ side: 'BuyLow', rows: allBuy }];
@@ -379,6 +381,8 @@ export function computeFrame(fs, inp) {
     bare,
     // Истории нет: шанса и итога за горизонт не посчитать.
     noHistory: !inp.history,
+    // История есть, а цен опционов на горизонт нет: траекторий не будет.
+    noPaths: Boolean(inp.history) && inp.paths !== false && !layered,
     buy,
     sell,
     all: allBuy,

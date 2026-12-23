@@ -275,7 +275,8 @@ export function hasExactExpiry(surface, settleMs, toleranceMs = 2 * 3600_000) {
  */
 export function hasQuotes(surface, settleMs) {
   const ex = surface?.expiries;
-  if (!ex?.length) return false;
+  // Одна дата — не поверхность: и о соседних сроках, и о самой себе судить не по чему.
+  if (!(ex?.length >= 2)) return false;
   return settleMs <= ex[ex.length - 1].expiry + 2 * 3600_000 && settleMs >= ex[0].expiry - MS_DAY;
 }
 
