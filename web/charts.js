@@ -1,5 +1,7 @@
 // Графики на голом SVG: без зависимостей, цвета берутся из переменных темы.
 
+import { fmtPct } from './format.js';
+
 const NS = 'http://www.w3.org/2000/svg';
 
 // Общее полотно для всех графиков панели и общий кегль подписей.
@@ -29,7 +31,7 @@ function niceTicks(min, max, count = 5) {
   return out;
 }
 
-const pct = (x) => `${(x * 100).toFixed(x < 0.1 ? 1 : 0)}%`;
+const pct = (x) => fmtPct(x, Math.abs(x) < 0.1 && x !== 0 ? 1 : 0);
 
 // Палитра по срокам: короткие сроки холоднее, длинные теплее.
 const DURATION_COLORS = ['#3b82f6', '#06b6d4', '#10b981', '#84cc16', '#eab308', '#f97316', '#ef4444', '#ec4899', '#a855f7', '#6366f1'];
@@ -65,7 +67,7 @@ export function scatterChart(
   container.innerHTML = '';
   const usable = rows.filter((r) => Number.isFinite(r[xKey]) && Number.isFinite(r[yKey]));
   if (!usable.length) {
-    container.innerHTML = '<div class="empty">нет данных для графика</div>';
+    container.innerHTML = '<p class="empty">Нет данных для графика</p>';
     return;
   }
 
@@ -75,7 +77,7 @@ export function scatterChart(
   // лестница 560, и подписи рассеяния выглядели вдвое мельче соседних.
   const W = CHART_W;
   const H = CHART_H;
-  const M = { top: 18, right: 22, bottom: 44, left: 58 };
+  const M = { top: 18, right: 22, bottom: 44, left: 70 };
   const iw = W - M.left - M.right;
   const ih = H - M.top - M.bottom;
 
@@ -117,7 +119,7 @@ export function scatterChart(
         'stroke-dasharray': '3 3',
       }),
     );
-    const t = el('text', { x: x(maxP) + 5, y: 12, 'font-size': FONT_LABEL }, `порог ${(maxP * 100).toFixed(1)}%`);
+    const t = el('text', { x: x(maxP) + 5, y: 12, 'font-size': FONT_LABEL }, `порог ${fmtPct(maxP, 0)}`);
     t.setAttribute('fill', 'var(--warn)');
     g.append(t);
   }
@@ -190,7 +192,7 @@ export function scatterChart(
     placed.push({ x: px, y: py + dy });
     const label = el(
       'text',
-      { x: px + 7, y: py + dy, 'font-size': FONT_LABEL, 'font-family': 'ui-monospace, monospace' },
+      { x: px + 7, y: py + dy, 'font-size': FONT_LABEL },
       `${Math.round(r.strike / 100) / 10}k·${r.duration}`,
     );
     label.setAttribute('fill', 'var(--ink-2)');
@@ -202,7 +204,7 @@ export function scatterChart(
   g.append(xl);
   const yl = el(
     'text',
-    { x: -ih / 2, y: -42, 'text-anchor': 'middle', 'font-size': FONT_AXIS, transform: `rotate(-90)` },
+    { x: -ih / 2, y: -56, 'text-anchor': 'middle', 'font-size': FONT_AXIS, transform: `rotate(-90)` },
     yLabel,
   );
   yl.setAttribute('fill', 'var(--ink-2)');
@@ -222,7 +224,7 @@ export function ladderChart(container, rows, { title, onHover } = {}) {
     .filter((r) => Number.isFinite(r.strike) && Number.isFinite(r.aprEff))
     .sort((a, b) => a.strike - b.strike);
   if (pts.length < 2) {
-    container.innerHTML = '<div class="empty">для выбранного среза мало точек</div>';
+    container.innerHTML = '<p class="empty">Для этого продукта мало страйков</p>';
     return;
   }
 
@@ -264,7 +266,7 @@ export function ladderChart(container, rows, { title, onHover } = {}) {
     lastX = px;
     const lb = el(
       'text',
-      { x: px, y: ih + 20, 'text-anchor': 'middle', 'font-size': FONT_TICK, 'font-family': 'ui-monospace, monospace' },
+      { x: px, y: ih + 20, 'text-anchor': 'middle', 'font-size': FONT_TICK },
       (p.strike / 1000).toFixed(p.strike % 1000 === 0 ? 0 : 1) + 'k',
     );
     lb.setAttribute('fill', 'var(--ink-3)');
@@ -275,7 +277,7 @@ export function ladderChart(container, rows, { title, onHover } = {}) {
   const spot = pts[0].spot;
   if (spot >= xMin && spot <= xMax) {
     g.append(el('line', { x1: x(spot), x2: x(spot), y1: 0, y2: ih, stroke: 'var(--ink-3)', 'stroke-width': 1 }));
-    const lb = el('text', { x: x(spot) + 5, y: 12, 'font-size': FONT_LABEL }, 'спот');
+    const lb = el('text', { x: x(spot) + 5, y: 12, 'font-size': FONT_LABEL }, 'цена');
     lb.setAttribute('fill', 'var(--ink-3)');
     g.append(lb);
   }
@@ -320,11 +322,11 @@ export function ladderChart(container, rows, { title, onHover } = {}) {
   legend.append(
     el('line', { x1: 132, x2: 154, y1: -4, y2: -4, stroke: 'var(--ink-3)', 'stroke-width': 1.6, 'stroke-dasharray': '5 4' }),
   );
-  legend.append(el('text', { x: 160, y: 0, 'font-size': FONT_LABEL }, 'эквивалент цены опциона'));
+  legend.append(el('text', { x: 160, y: 0, 'font-size': FONT_LABEL }, 'цена опциона'));
   const flagged = pts.filter((p) => p.laddered).length;
   if (flagged) {
     legend.append(el('circle', { cx: 340, cy: -4, r: 4, fill: 'var(--warn)' }));
-    const w = el('text', { x: 350, y: 0, 'font-size': FONT_LABEL }, `перекос лестницы (${flagged})`);
+    const w = el('text', { x: 350, y: 0, 'font-size': FONT_LABEL }, `перекос (${flagged})`);
     w.setAttribute('fill', 'var(--warn)');
     legend.append(w);
   }

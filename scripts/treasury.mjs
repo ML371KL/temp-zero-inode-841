@@ -7,7 +7,7 @@
 // последний хороший файл. Ошибкой (код 1) кончается лишь случай, когда свежих
 // данных нет, а лежащие старше недели или их нет вовсе, — тогда GitHub пришлёт письмо.
 
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parseTreasuryCsv, validCurve, curveAge, CURVE_WARN_DAYS } from '../web/rates.js';
 
@@ -45,7 +45,9 @@ export async function update(dir, { now = Date.now(), load = fetch } = {}) {
   const year = new Date(now).getUTCFullYear();
   const got = (await yearFile(year, load)) ?? (await yearFile(year - 1, load));
   if (got && (!prev || got.date > prev.date || (got.date === prev.date && JSON.stringify(got.tenors) !== JSON.stringify(prev.tenors)))) {
-    const curve = { date: got.date, tenors: got.tenors, takenAt: new Date(now).toISOString(), source: 'home.treasury.gov' };
+    // Есть ли рядом сводка архива ставок: страница не запрашивает файл, которого нет.
+    const hasStats = await access(path.join(dir, 'apr-stats.json')).then(() => true, () => false);
+    const curve = { date: got.date, tenors: got.tenors, takenAt: new Date(now).toISOString(), source: 'home.treasury.gov', hasStats };
     await mkdir(dir, { recursive: true });
     await writeFile(file, `${JSON.stringify(curve, null, 1)}\n`);
     return { ok: true, changed: true, curve, note: `записана кривая от ${curve.date}` };

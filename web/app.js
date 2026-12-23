@@ -1,4 +1,5 @@
 // Оркестровка панели: сбор данных, пересчёт раз в секунду, отрисовка.
+// Расчёт кадра — frame.js, тексты первого экрана и задач — view.js.
 
 import {
   fetchProducts,
@@ -8,8 +9,6 @@ import {
   fetchRiskFree,
   fetchKlines,
   fetchAprStats,
-  fetchTreasuryCurve,
-  rateForHorizon,
   OfferStream,
   SpotStream,
   SpotWatchdog,
@@ -19,19 +18,18 @@ import {
   hasOpenProducts,
   UnknownProducts,
 } from './feeds.js';
-import { buildSurface, forwardVol } from './surface.js';
+import { fetchTreasuryFile, fetchSofr, pickRate, validCurve } from './rates.js';
+import { buildSurface } from './surface.js';
 import { computeFrame, createFrameState, runPathSlice } from './frame.js';
 import { Archive, STATS_INTERVAL_MS, PRUNE_INTERVAL_MS } from './archive.js';
-import {
-  History,
-  pickAnchors,
-  computeStrategy,
-  isStale,
-  OPTIONS_MAX_AGE_MS,
-  MIN_INDEPENDENT_WINDOWS,
-} from './model.js';
-import { basisFromConversion, interestRate, cyclesToRecover, rnLossProfile, STRESS_LEVEL, MS_DAY } from './quant.js';
-import { scatterChart, ladderChart, durationColor } from './charts.js';
+import { History, isStale, OPTIONS_MAX_AGE_MS, MIN_INDEPENDENT_WINDOWS } from './model.js';
+import { basisFromConversion, interestRate, parseDuration, MS_DAY } from './quant.js';
+import { needShare } from './pay.js';
+import { smileTail } from './smile.js';
+import { listTerms, reviveTerms, liveProduct } from './terms.js';
+import { scatterChart, ladderChart } from './charts.js';
+import { fmtPct, fmtSigned, fmtUsd, fmtMoney, fmtBtc, fmtSpan, fmtGrowth, termName, plural, listWords, NB } from './format.js';
+import { decisionWords, scaleHtml, facts, parkHtml, buyHtml, sellHtml, whyHtml } from './view.js';
 
 // ───────────────────────────────────────────────────────── состояние
 
@@ -39,23 +37,20 @@ const state = {
   products: [],
   quotes: new Map(),
   spot: null,
-  spotDir: 0,
   surface: null,
   history: null,
-  // Рабочая альтернативная стоимость доллара. По умолчанию — доходность бумаг
-  // казначейства США на срок вашего горизонта, а не то, что платит биржа:
-  // гибкий депозит Bybit даёт 1.6% там, где трёхмесячные бумаги дают 3.8%,
-  // и сравнивать стратегию надо с тем, что доллар может заработать вообще.
-  riskFree: null,
-  // Что платит именно биржа — показывается рядом для справки.
-  bybitUsdt: null,
+  // Альтернативная ставка по источникам: файл ветки data, последнее удачное
+  // значение этого браузера, SOFR, депозит Bybit. Рабочую выбирает pickRate.
   treasury: null,
+  treasuryCached: null,
+  sofr: null,
+  bybitUsdt: null,
+  rate: null,
   // Ставка по BTC нужна отдельно: Sell High запирает монету, и стоимость этого
   // простоя измеряется ставкой по монете, а не по доллару.
   riskFreeBtc: null,
-  // Сценарий рынка: рост центральной линии и срочная структура волатильности.
-  varCurve: null,
   scenarioInfo: null,
+  varCurve: null,
   stats: null,
   archive: null,
   // Архив открывается в фоне с самого запуска; до готовности — «открывается».
@@ -64,7 +59,11 @@ const state = {
   lastQuoteAt: 0,
   lastOptionsAt: 0,
   errors: [],
-  ladderProduct: null,
+  // Продукт на графике лестницы — целиком, а не номером: после переката по нему
+  // находится такой же новый.
+  ladder: null,
+  termsDropped: [],
+  frame: null,
 };
 
 // Кэш траекторного слоя и фоновая задача его пересчёта (frame.js).
@@ -73,16 +72,23 @@ const frameState = createFrameState();
 const spotWatch = new SpotWatchdog();
 
 const PREF_KEY = 'dual-assets-radar-ui';
+const RATE_KEY = 'dual-assets-radar-treasury';
 const ui = {
+  task: 'park',
   vip: false,
+  // Пятница: VIP включается сам. Здесь день, на который это выключили руками.
+  vipOffDay: '',
   amount: 10000,
+  bad: '',
+  buyPrice: '',
   maxP: 0.15,
   measure: 'max',
-  // Две постановки задачи, а не одна: «эта покупка сейчас» и «стратегия до даты».
-  // Панель обязана всегда показывать, в какой она находится, — ответы у них
-  // расходятся почти полностью.
+  // Два вида фронта: «одна сделка» и «стратегия до даты».
   mode: 'single',
-  sort: 'aprEff',
+  sort: 'edge',
+  // Сроки — ключами, которые переживают смену меток (terms.js). durations —
+  // метки прошлой версии: переводятся в ключи при первой загрузке продуктов.
+  terms: [],
   durations: [],
   tz: 'local',
   theme: null,
@@ -95,16 +101,17 @@ const ui = {
   convApy: '',
   convDuration: '1',
   horizon: '90',
-  // Свёрнутые панели и таблицы, показанные целиком. Длинные списки по
-  // умолчанию обрезаются: страница про решение, а не про перечисление.
-  collapsed: {},
+  // Раскрытые разделы, таблицы целиком и таблицы со всеми колонками.
+  open: {},
   expanded: {},
+  cols: {},
 };
 
 // Сколько строк показывать в длинной таблице до нажатия «показать все».
 const ROW_PREVIEW = 8;
 
-const SORT_KEYS = new Set(['aprEff', 'edgeApr', 'expNet', 'pConv', 'pHorizon', 'settle']);
+const SORT_KEYS = new Set(['edge', 'aprEff', 'edgeApr', 'expNet', 'pConv', 'pHorizon', 'settle']);
+const TASKS = new Set(['park', 'buy', 'sell']);
 
 function loadPrefs() {
   try {
@@ -112,11 +119,19 @@ function loadPrefs() {
   } catch {
     /* повреждённые настройки не должны мешать запуску */
   }
-  // Сохранённая сортировка могла остаться от снятого варианта: «APR на единицу
-  // риска» делил годовую ставку на вероятность за одну сделку, то есть множил
-  // перекос осей, а «ожидаемый чистый APR» переехал на согласованную серию.
-  if (!SORT_KEYS.has(ui.sort)) ui.sort = 'aprEff';
+  if (!SORT_KEYS.has(ui.sort)) ui.sort = 'edge';
   if (ui.mode !== 'single' && ui.mode !== 'strategy') ui.mode = 'single';
+  if (!TASKS.has(ui.task)) ui.task = 'park';
+  if (!(ui.maxP > 0 && ui.maxP <= 1)) ui.maxP = 0.15;
+  if (!['90', '180', '365'].includes(String(ui.horizon))) ui.horizon = '90';
+  for (const k of ['open', 'expanded', 'cols']) if (!ui[k] || typeof ui[k] !== 'object') ui[k] = {};
+  for (const k of ['terms', 'durations']) if (!Array.isArray(ui[k])) ui[k] = [];
+  try {
+    const c = JSON.parse(localStorage.getItem(RATE_KEY) || 'null');
+    if (validCurve(c)) state.treasuryCached = c;
+  } catch {
+    /* нет сохранённой кривой */
+  }
 }
 
 function savePrefs() {
@@ -127,168 +142,28 @@ function savePrefs() {
   }
 }
 
-// ───────────────────────────────────────────────────────── форматирование
+// ───────────────────────────────────────────────────────── мелочи отрисовки
 
 const $ = (id) => document.getElementById(id);
 
-const nf = (digits) => new Intl.NumberFormat('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits });
-const money0 = nf(0);
-const money2 = nf(2);
-
-function fmtPct(x, digits = 2) {
-  if (x == null || !Number.isFinite(x)) return '—';
-  return `${(x * 100).toFixed(digits)}%`;
-}
-
-function fmtSigned(x, digits = 2) {
-  if (x == null || !Number.isFinite(x)) return '—';
-  const s = (x * 100).toFixed(digits);
-  return `${x > 0 ? '+' : ''}${s}%`;
-}
-
-function fmtUsd(x, digits = 0) {
-  if (x == null || !Number.isFinite(x)) return '—';
-  return (digits ? money2 : money0).format(x);
-}
-
-function fmtBtc(x) {
-  if (x == null || !Number.isFinite(x)) return '—';
-  return x.toFixed(8);
-}
-
-function fmtSpan(days) {
-  if (days == null || !Number.isFinite(days)) return '—';
-  const total = Math.max(0, Math.round(days * 1440));
-  const d = Math.floor(total / 1440);
-  const h = Math.floor((total % 1440) / 60);
-  const m = total % 60;
-  if (d > 0) return `${d}д ${h}ч`;
-  if (h > 0) return `${h}ч ${m}м`;
-  return `${m}м`;
+/** Разметка меняется, только если стала другой: страница не дёргается под курсором. */
+const painted = new WeakMap();
+function setHtml(el, html) {
+  if (painted.get(el) === html) return;
+  painted.set(el, html);
+  el.innerHTML = html;
 }
 
 function fmtTime(ms) {
   const d = new Date(ms);
-  if (ui.tz === 'utc') {
-    return `${String(d.getUTCDate()).padStart(2, '0')}.${String(d.getUTCMonth() + 1).padStart(2, '0')} ${String(
-      d.getUTCHours(),
-    ).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
-  }
-  return `${String(d.getDate()).padStart(2, '0')}.${String(d.getMonth() + 1).padStart(2, '0')} ${String(
-    d.getHours(),
-  ).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-}
-
-/** Сколько циклов процента в BTC закроют разрыв с себестоимостью. */
-function fmtRecovery(rec) {
-  if (!rec) return '<span class="muted">—</span>';
-  if (rec.cycles === 0) return '<span class="pos">не нужно</span>';
-  // Отсутствие числа означает не «неизвестно», а «дольше любого разумного срока».
-  if (rec.cycles == null) return '<span class="neg">&gt; 400</span>';
-  return `${rec.cycles} · ${fmtSpan(rec.days)}`;
-}
-
-/**
- * Пометка перекоса лестницы: соседний страйк того же продукта одновременно
- * безопаснее и платит не меньше, значит эта оферта бессмысленна.
- */
-function fmtLadderFlag(row) {
-  if (!row.laddered) return '';
-  return (
-    ` <span class="flag" title="страйк ${fmtUsd(row.laddered.strike, 2)} того же продукта ` +
-    `платит ${fmtPct(row.laddered.apy, 2)} против ${fmtPct(row.apy, 2)} и при этом безопаснее">⚠</span>`
-  );
-}
-
-/**
- * Историческая вероятность вместе с весом выборки. Тонкая выборка приглушается
- * и в осторожном режиме вообще не участвует в отборе.
- */
-function fmtHist(row) {
-  const value = row.pHistScaled ?? row.pHist;
-  if (value == null) return '<span class="muted">—</span>';
-  const ind = row.histInfo?.independent;
-  const thin = ind != null && ind < MIN_INDEPENDENT_WINDOWS;
-  const parts = [];
-  if (ind != null) parts.push(`независимых окон: ${Math.round(ind)}`);
-  if (row.pHistScaled != null && row.pHist != null) {
-    parts.push(`без нормировки: ${fmtPct(row.pHist, 2)}`);
-  }
-  const title = parts.length ? ` title="${parts.join(' · ')}"` : '';
-  return `<span class="${thin ? 'muted' : ''}"${title}>${fmtPct(value, 2)}${thin ? '&nbsp;·&nbsp;тонкая' : ''}</span>`;
-}
-
-/** Перцентиль текущей ставки относительно собранного архива. */
-// Подпись перцентиля. Упор шкалы помечается знаком «≤» или «≥»: за краем сетки
-// квантилей вернуть можно только сам край, и выдавать его за ранг нельзя.
-// Охват берётся фактический, а не «за месяц», как было зашито раньше.
-function percentileLabel(row) {
-  const p = Math.round(row.aprPercentile * 100);
-  const sign = row.aprPercentileClamp === 'low' ? '≤' : row.aprPercentileClamp === 'high' ? '≥' : '';
-  const n = row.aprBucketN;
-  const word = n % 10 === 1 && n % 100 !== 11 ? 'наблюдению' : 'наблюдениям';
-  const span = row.aprBucketDays ? `${n} ${word} за ${row.aprBucketDays} сут` : `${n} ${word}`;
-  return { p, sign, tone: p >= 75 ? 'pos' : p <= 25 ? 'neg' : '', title: `по ${span}` };
-}
-
-function fmtPercentile(row) {
-  if (row.aprPercentile == null) return '<span class="muted">—</span>';
-  const { p, sign, tone, title } = percentileLabel(row);
-  return `<span class="${tone}" title="${title}">${sign}${p}</span>`;
+  const two = (x) => String(x).padStart(2, '0');
+  return ui.tz === 'utc'
+    ? `${two(d.getUTCDate())}.${two(d.getUTCMonth() + 1)} ${two(d.getUTCHours())}:${two(d.getUTCMinutes())}`
+    : `${two(d.getDate())}.${two(d.getMonth() + 1)} ${two(d.getHours())}:${two(d.getMinutes())}`;
 }
 
 const cls = (x) => (x == null || !Number.isFinite(x) ? 'muted' : x > 0 ? 'pos' : x < 0 ? 'neg' : '');
-
-// Оферта платит меньше альтернативной ставки за свой срок: σ оферты у неё нет,
-// и вместо премии σ показывается это.
-const BELOW_RF = '<span class="neg">ниже альт. ставки</span>';
-
-function fmtVolEdge(r, digits = 1) {
-  if (r.belowRiskFree) return BELOW_RF;
-  return `<span class="${cls(r.volEdge)}">${fmtSigned(r.volEdge, digits)}</span>`;
-}
-
-function fmtOfferVol(r) {
-  return r.belowRiskFree ? BELOW_RF : fmtPct(r.offerVol, 1);
-}
-
-/** Плашка σ на карточке. */
-function volTag(row) {
-  if (row.belowRiskFree) return '<span class="tag warn">ниже альт. ставки</span>';
-  if (row.volEdge > 0) return `<span class="tag good">σ +${(row.volEdge * 100).toFixed(1)}</span>`;
-  if (row.volEdge < 0) return `<span class="tag warn">σ ${(row.volEdge * 100).toFixed(1)}</span>`;
-  return '';
-}
-
-/**
- * Глубина конвертации. Вероятность отвечает «как часто», глубина — «сколько»,
- * и без второго числа порог вероятности не ограничивает деньги: при одинаковых
- * 7% восьмичасовая оферта теряет 0.04% капитала, а 236-дневная 1.6%.
- */
-function fmtDepth(row, field, digits = 2) {
-  const v = row.depth?.[field];
-  if (v == null || !Number.isFinite(v)) return '<span class="muted">—</span>';
-  return `${(v * 100).toFixed(digits)}%`;
-}
-
-/** Лимит на сумму по этому страйку — жёсткое ограничение биржи, не оценка. */
-function fmtLimit(row) {
-  if (!Number.isFinite(row.maxInvest) || row.maxInvest <= 0) return '<span class="muted">—</span>';
-  const amount = Number(ui.amount) || 0;
-  const tight = amount > 0 && row.maxInvest < amount;
-  return `<span class="${tight ? 'neg' : 'muted'}"${tight ? ' title="введённая сумма больше лимита этой оферты"' : ''}>${fmtUsd(row.maxInvest)}</span>`;
-}
-
-/**
- * Сколько живёт котировка. Ставки Bybit протухают за 8–20 секунд, и строка со
- * сработавшим сроком — это уже не то, что подтвердит биржа.
- */
-function fmtQuoteAge(row) {
-  if (!Number.isFinite(row.quoteExpiresAt) || row.quoteExpiresAt <= 0) return '<span class="muted">—</span>';
-  const left = (row.quoteExpiresAt - Date.now()) / 1000;
-  if (left < 0) return `<span class="neg" title="биржа пересчитает ставку">истекла</span>`;
-  return `<span class="${left < 5 ? 'warn-text' : 'muted'}">${left.toFixed(0)} с</span>`;
-}
+const DASH = '<span class="muted">—</span>';
 
 // ───────────────────────────────────────────────────────── загрузка данных
 
@@ -298,7 +173,8 @@ async function loadProducts() {
     clearError('продукты:');
     // Котировки прошедших продуктов больше не нужны.
     pruneQuotes(state.quotes, state.products);
-    renderDurationChips();
+    syncTerms();
+    renderTerms();
   } catch (e) {
     pushError(`продукты: ${e.message}`);
   }
@@ -369,6 +245,31 @@ async function loadHistory() {
   }
 }
 
+/**
+ * Ставка T-bill. Файл ветки data — раз в шесть часов; пока он не отвечает —
+ * повтор через минуту, потом реже (до десяти минут), а рядом загружается SOFR.
+ */
+let rateTimer = null;
+async function loadTreasury(attempt = 0) {
+  clearTimeout(rateTimer);
+  try {
+    state.treasury = await fetchTreasuryFile();
+    state.treasuryCached = state.treasury;
+    try {
+      localStorage.setItem(RATE_KEY, JSON.stringify(state.treasury));
+    } catch {
+      /* приватный режим */
+    }
+    rateTimer = setTimeout(() => loadTreasury(), 6 * 3600_000);
+  } catch {
+    // Старый файл остаётся в работе, пока ему меньше десяти дней: так решает pickRate.
+    rateTimer = setTimeout(() => loadTreasury(attempt + 1), Math.min(600_000, 60_000 * 2 ** attempt));
+    state.sofr = (await fetchSofr().catch(() => null)) ?? state.sofr;
+    if (state.bybitUsdt == null) state.bybitUsdt = await fetchRiskFree('USDT');
+  }
+  render();
+}
+
 function pushError(msg) {
   state.errors = [msg, ...state.errors.filter((m) => m !== msg)].slice(0, 3);
 }
@@ -378,25 +279,65 @@ function clearError(prefix) {
   state.errors = state.errors.filter((m) => !m.startsWith(prefix));
 }
 
+/** Сводка с ветки data появляется, только если архив наполняют извне. */
+async function loadRemoteStats() {
+  if (!state.treasury?.hasStats) return;
+  const s = await fetchAprStats();
+  if (s?.kind !== 'share') return;
+  state.stats = s;
+  state.statsRemote = true;
+}
+
 // ───────────────────────────────────────────────────────── расчёт
 
 const horizonDays = () => Number(ui.horizon) || 90;
 
-/** Альтернативная стоимость доллара на срок вашего горизонта. */
-function opportunityRate() {
-  const typed = ui.rfOpp === '' ? null : Number(ui.rfOpp) / 100;
-  if (Number.isFinite(typed) && typed >= 0) return typed;
-  const t = rateForHorizon(state.treasury, horizonDays());
-  return t ? t.rate : (state.bybitUsdt ?? 0);
+/** Рабочая альтернативная ставка с названием источника; null — неизвестна. */
+function currentRate() {
+  return pickRate({
+    typed: ui.rfOpp === '' || ui.rfOpp == null ? null : Number(ui.rfOpp) / 100,
+    file: state.treasury,
+    cached: state.treasuryCached,
+    sofr: state.sofr,
+    deposit: state.bybitUsdt,
+    horizonDays: horizonDays(),
+    now: Date.now(),
+  });
 }
 
 /**
- * Кадр: все вычисления без DOM — в frame.js. Предпосылки о рынке (рост BTC и
- * кривая волатильности) там же; траекторный слой — из кэша, который
- * обновляется фоновой задачей (runPathJob).
+ * VIP сейчас. По пятницам (UTC) VIP-оферты открыты всем, поэтому включаются сами;
+ * сохранённая настройка не меняется, а выключить их можно на этот день.
+ */
+function vipNow(now = Date.now()) {
+  const d = new Date(now);
+  const day = d.toISOString().slice(0, 10);
+  const friday = d.getUTCDay() === 5;
+  const auto = friday && !ui.vip && ui.vipOffDay !== day;
+  return { on: Boolean(ui.vip) || auto, auto, friday, day };
+}
+
+const isOpen = (key) => Boolean(ui.open[key]);
+
+/** Себестоимость BTC по введённым параметрам покупки. */
+function conversionBasis() {
+  const price = Number(ui.convPrice);
+  if (!(price > 0)) return null;
+  if (!ui.convWasDual) return { basis: price, note: '' };
+  const apy = Number(ui.convApy) / 100;
+  const days = Number(ui.convDuration);
+  if (!(apy > 0) || !(days > 0)) return { basis: price, note: 'процент Buy Low не учтён: не введена его ставка' };
+  return { basis: basisFromConversion(price, apy, days), note: `страйк ${fmtUsd(price)} с учётом процента ${fmtPct(interestRate(apy, days), 2)}` };
+}
+
+/**
+ * Кадр: все вычисления без DOM — в frame.js. Траекторный слой нужен не всегда:
+ * без раскрытых фронтов, таблиц и цены покупки он не считается вовсе.
  */
 function computeCurrentFrame() {
   const info = conversionBasis();
+  const fronts = isOpen('fronts') || isOpen('charts');
+  const sells = ui.task === 'sell' || isOpen('sells');
   const frame = computeFrame(frameState, {
     products: state.products,
     quotes: state.quotes,
@@ -405,11 +346,12 @@ function computeCurrentFrame() {
     surface: state.surface,
     optionsAt: state.lastOptionsAt,
     history: state.history,
-    riskFree: state.riskFree,
+    riskFree: state.rate?.rate ?? null,
     riskFreeBtc: state.riskFreeBtc,
     stats: state.stats,
-    ui,
-    basis: info?.basis ?? null,
+    ui: { ...ui, vip: vipNow().on, mode: fronts ? ui.mode : 'single' },
+    basis: sells ? (info?.basis ?? null) : null,
+    paths: fronts || isOpen('offers') || (sells && info != null),
   });
   state.scenarioInfo = frame.scenarioInfo;
   state.varCurve = frame.varCurve;
@@ -446,6 +388,7 @@ function schedulePathJob() {
 
 function sortRows(rows) {
   const key = ui.sort;
+  if (key === 'edge') return [...rows].sort((a, b) => (b.pay?.edge ?? -Infinity) - (a.pay?.edge ?? -Infinity));
   const copy = [...rows];
   if (key === 'settle') return copy.sort((a, b) => a.timing.settle - b.timing.settle || b.aprEff - a.aprEff);
   // Риск сортируем по возрастанию: сверху самое осторожное.
@@ -453,970 +396,538 @@ function sortRows(rows) {
   return copy.sort((a, b) => (b[key] ?? -Infinity) - (a[key] ?? -Infinity));
 }
 
-/** Себестоимость BTC по введённым параметрам конвертации. */
-function conversionBasis() {
-  const price = Number(ui.convPrice);
-  if (!(price > 0)) return null;
-  if (!ui.convWasDual) return { basis: price, note: 'введена как есть' };
-  const apy = Number(ui.convApy) / 100;
-  const days = Number(ui.convDuration);
-  if (!(apy > 0) || !(days > 0)) return { basis: price, note: 'без учёта процента: не задан APR оферты' };
-  const basis = basisFromConversion(price, apy, days);
-  const i = interestRate(apy, days);
+// ───────────────────────────────────────────────────────── ячейки таблиц
+
+const BELOW_RF = '<span class="neg">ниже T-bill</span>';
+
+const termCell = (r) => `${r.isVip ? '<span class="vip">VIP</span> ' : ''}${r.duration}`;
+
+/** Перекос лестницы: соседний страйк того же продукта безопаснее и платит не меньше. */
+function strikeCell(r) {
+  if (!r.laddered) return fmtUsd(r.strike, r.strike % 1 ? 1 : 0);
+  return `${fmtUsd(r.strike, r.strike % 1 ? 1 : 0)} <span class="flag" title="страйк ${fmtUsd(r.laddered.strike)} безопаснее и платит ${fmtPct(r.laddered.apy)} против ${fmtPct(r.apy)}">⚠</span>`;
+}
+
+/** Историческая вероятность вместе с весом выборки: тонкая приглушена. */
+function histCell(r) {
+  const value = r.pHistScaled ?? r.pHist;
+  if (value == null) return DASH;
+  const ind = r.histInfo?.independent;
+  const thin = ind != null && ind < MIN_INDEPENDENT_WINDOWS;
+  return `<span class="${thin ? 'muted' : ''}" title="независимых окон ${Math.round(ind ?? 0)}, без нормировки ${fmtPct(r.pHist)}">${fmtPct(value)}${thin ? ' · мало окон' : ''}</span>`;
+}
+
+/** Перцентиль доли платы среди собранного архивом. */
+function percentileCell(r) {
+  if (r.aprPercentile == null) return DASH;
+  const p = Math.round(r.aprPercentile * 100);
+  const sign = r.aprPercentileClamp === 'low' ? '≤' : r.aprPercentileClamp === 'high' ? '≥' : '';
+  return `<span class="${p >= 75 ? 'pos' : p <= 25 ? 'neg' : ''}" title="${r.aprBucketN} ${plural(r.aprBucketN, 'наблюдение', 'наблюдения', 'наблюдений')} за ${r.aprBucketDays} дн.">${sign}${p}</span>`;
+}
+
+const paidCell = (r) => (r.pay == null ? DASH : `${fmtPct(r.pay.paid, 0)} / ${r.pay.need == null ? '—' : fmtPct(r.pay.need, 0)}`);
+const edgeCell = (r) => (r.pay?.edge == null ? DASH : `<span class="${cls(r.pay.edge)}" title="погрешность ±${fmtPct(r.pay.edgeSd, 1)}">${fmtSigned(r.pay.edge, 1)}</span>`);
+const volEdgeCell = (r) => (r.belowRiskFree ? BELOW_RF : `<span class="${cls(r.volEdge)}">${fmtSigned(r.volEdge, 1)}</span>`);
+const depthCell = (r, field, digits = 2) => (Number.isFinite(r.depth?.[field]) ? fmtPct(r.depth[field], digits) : DASH);
+const stressCell = (r) => fmtPct(r.lossRN?.stress, 1);
+
+/** Лимит биржи на страйк; в USDT у Buy Low, в BTC у Sell High. */
+function limitCell(r) {
+  if (!(r.maxInvest > 0)) return DASH;
+  const text = r.direction === 'BuyLow' ? fmtUsd(r.maxInvest) : fmtBtc(r.maxInvest, 4);
+  return r.fits === false ? `<span class="warn" title="введённая сумма не помещается">${text}</span>` : text;
+}
+
+/** Сколько ещё живёт котировка. */
+function quoteCell(r) {
+  if (!(r.quoteExpiresAt > 0)) return DASH;
+  const left = (r.quoteExpiresAt - Date.now()) / 1000;
+  return left < 0 ? '<span class="neg">истекла</span>' : `${left.toFixed(0)} с`;
+}
+
+/** Сколько циклов процента закроют разрыв с ценой покупки — и шанс продать раньше. */
+function recoveryCell(r) {
+  if (!r.recovery) return DASH;
+  if (r.recovery.cycles === 0) return 'не нужно';
+  const n = r.recovery.cycles == null ? 'больше 400' : `${r.recovery.cycles} · ${fmtSpan(Math.round(r.recovery.days))}`;
+  return r.pExitHorizon == null ? n : `${n} <span class="muted">продадут раньше: ${fmtPct(r.pExitHorizon, 0)}</span>`;
+}
+
+/** Цена шага: сколько п.п. доходности за п.п. риска; только внутри срока. */
+function stepCell(x) {
+  return x == null || !Number.isFinite(x) ? DASH : x >= 100 ? '≫' : fmtUsd(x, 2);
+}
+
+const settleCell = (r) => fmtTime(r.timing.settle);
+
+// Третий элемент — колонка видна сразу; остальные — по кнопке «все колонки».
+const BUY_COLUMNS = [
+  ['Срок', termCell, 1],
+  ['Страйк', strikeCell, 1],
+  ['От цены', (r) => fmtSigned(r.moneyness, 1), 1],
+  ['APR с блокировкой', (r) => fmtPct(r.aprEff, 1), 1],
+  ['Шанс получить BTC', (r) => fmtPct(r.pConv, 1), 1],
+  ['Платят / нужно', paidCell, 1],
+  ['Преимущество, год', edgeCell, 1],
+  ['Плохой исход, $', (r) => fmtUsd(r.money?.bad), 1],
+  ['Процент, $', (r) => fmtUsd(r.money?.interest, 2), 1],
+  ['Лимит, USDT', limitCell, 1],
+  ['Сумма, USDT', (r) => fmtUsd(r.sum)],
+  ['APR заявленный', (r) => fmtPct(r.apy)],
+  ['APR в цикле', (r) => fmtPct(r.aprChained)],
+  ['Перцентиль платы', percentileCell],
+  ['Блокировка', (r) => fmtSpan(r.timing.lockDays)],
+  ['Без процента', (r) => fmtSpan(r.timing.idleDays)],
+  ['Шанс рыночный', (r) => fmtPct(r.pRN)],
+  ['Шанс по истории', histCell],
+  ['Риск за горизонт', (r) => fmtPct(r.pHorizon, 1)],
+  ['Средняя потеря', (r) => depthCell(r, 'expected', 3)],
+  ['Потеря при покупке BTC', (r) => depthCell(r, 'conditional')],
+  ['Худшие 5\u00a0%', stressCell],
+  ['σ рынка', (r) => fmtPct(r.sigma, 1)],
+  ['σ оферты', (r) => (r.belowRiskFree ? BELOW_RF : fmtPct(r.offerVol, 1))],
+  ['Премия σ', volEdgeCell],
+  ['Премия к опционам, год', (r) => `<span class="${cls(r.edgeApr)}">${fmtSigned(r.edgeApr, 1)}</span>`],
+  ['Ожидаемый чистый', (r) => `<span class="${cls(r.expNet)}">${fmtSigned(r.expNet, 1)}</span>`],
+  ['BTC при покупке', (r) => fmtBtc(r.money?.btcIfConverted, 6)],
+  ['Котировка', quoteCell],
+  ['Расчёт', settleCell],
+];
+
+const SELL_COLUMNS = [
+  ['Срок', termCell, 1],
+  ['Страйк', strikeCell, 1],
+  ['От цены', (r) => fmtSigned(r.moneyness, 1), 1],
+  ['APR с блокировкой', (r) => fmtPct(r.aprEff, 1), 1],
+  ['Шанс продать', (r) => fmtPct(r.pConv, 1), 1],
+  ['Платят / нужно', paidCell, 1],
+  ['Шанс за горизонт', (r) => fmtPct(r.pExitHorizon, 1), 1],
+  ['Прибыль к выходу', (r) => `<span class="${cls(r.profitAtExit)}">${fmtSigned(r.profitAtExit, 1)}</span>`, 1],
+  ['К «держать BTC», $', (r) => `<span class="${cls(r.vsHold)}">${fmtUsd(r.vsHoldMoney)}</span>`, 1],
+  ['Лимит, BTC', limitCell, 1],
+  ['APR заявленный', (r) => fmtPct(r.apy)],
+  ['APR в цикле', (r) => fmtPct(r.aprChained)],
+  ['Блокировка', (r) => fmtSpan(r.timing.lockDays)],
+  ['Порог безубытка', (r) => fmtUsd(r.breakeven, 0)],
+  ['Запас', (r) => `<span class="${cls(r.cushion)}">${fmtSigned(r.cushion, 1)}</span>`],
+  ['Выручка, USDT', (r) => fmtUsd(r.usdtIfSold)],
+  ['Прибыль, USDT', (r) => `<span class="${cls(r.profitUsdt)}">${fmtUsd(r.profitUsdt)}</span>`],
+  ['Прибыль за цикл', (r) => `<span class="${cls(r.profitPct)}">${fmtSigned(r.profitPct, 2)}</span>`],
+  ['Лимитный ордер за горизонт', (r) => fmtPct(r.pTouchHorizon, 1)],
+  ['Ждать, не дольше горизонта', (r) => fmtSpan(Math.round(r.expExitDays))],
+  ['Прибыль × шанс, год', (r) => fmtPct(r.exitSpeed, 1)],
+  ['К «держать», типично', (r) => `<span class="${cls(r.vsHoldMedian)}">${fmtSigned(r.vsHoldMedian, 1)}</span>`],
+  ['Упущенный рост, худшие 5\u00a0%', stressCell],
+  ['Премия σ', volEdgeCell],
+  ['Циклов до безубытка', recoveryCell],
+  ['Котировка', quoteCell],
+  ['Расчёт', settleCell],
+];
+
+const FRONTIER_COLUMNS = [
+  ['Срок', termCell],
+  ['Страйк', strikeCell],
+  ['От цены', (r) => fmtSigned(r.moneyness, 1)],
+  ['Шанс получить BTC', (r) => fmtPct(r.pConv, 1)],
+  ['APR с блокировкой', (r) => fmtPct(r.aprEff, 1)],
+  ['APR в цикле', (r) => fmtPct(r.aprChained, 1)],
+  ['Риск за горизонт', (r) => fmtPct(r.pHorizon, 1)],
+  ['Платят / нужно', paidCell],
+  ['Преимущество, год', edgeCell],
+  ['Цена шага внутри срока', (r) => stepCell(r.marginal)],
+  ['Процент, $', (r) => fmtUsd(r.money?.interest, 2)],
+  ['Расчёт', settleCell],
+];
+
+const EXIT_FRONT_COLUMNS = [
+  ['Срок', termCell],
+  ['Страйк', strikeCell],
+  ['От цены', (r) => fmtSigned(r.moneyness, 1)],
+  ['Прибыль к выходу', (r) => fmtSigned(r.profitAtExit, 1)],
+  ['Шанс за горизонт', (r) => fmtPct(r.pExitHorizon, 1)],
+  ['Лимитный ордер', (r) => fmtPct(r.pTouchHorizon, 1)],
+  ['Циклов', (r) => (r.horizonInfo ? String(r.horizonInfo.cycles) : '—')],
+  ['Ждать, не дольше горизонта', (r) => fmtSpan(Math.round(r.expExitDays))],
+  ['Прибыль × шанс, год', (r) => fmtPct(r.exitSpeed, 1)],
+  ['К «держать BTC»', (r) => `<span class="${cls(r.vsHold)}">${fmtSigned(r.vsHold, 1)}</span>`],
+  ['Платят / нужно', paidCell],
+  ['Цена шага внутри срока', (r) => stepCell(r.marginal)],
+  ['Расчёт', settleCell],
+];
+
+/** Рост BTC, при котором стратегия лучше USDT и лучше смеси, — словами. */
+function growthWords(g) {
+  if (!g) return { usdt: '…', both: '…' };
+  const lo = '−60', hi = '+120';
+  const edge = (x) => (x === -Infinity ? `${lo}${NB}%` : x === Infinity ? `${hi}${NB}%` : fmtGrowth(x));
   return {
-    basis,
-    note: `страйк ${fmtUsd(price)} минус начисленные ${fmtPct(i, 3)} → фактическая цена ${fmtUsd(basis, 2)}`,
+    usdt: g.usdtFrom == null ? `ни при каком до ${hi}${NB}%` : `от ${edge(g.usdtFrom)}`,
+    both: g.from == null ? 'такого роста нет' : `от ${edge(g.from)} до ${edge(g.to)}`,
   };
+}
+
+const STRATEGY_COLUMNS = [
+  ['Срок', termCell],
+  ['Страйк', strikeCell],
+  ['От цены', (r) => fmtSigned(r.moneyness, 1)],
+  ['Закончить в BTC', (r) => fmtPct(r.stratRisk, 1)],
+  ['Шанс за сделку', (r) => fmtPct(r.pRN, 1)],
+  ['Итог, год', (r) => `<span class="${cls(r.stratGeo)}">${fmtSigned(r.stratGeo, 1)}</span>${r.growth?.se ? ` <span class="muted">±${fmtUsd(r.growth.se * 100, 0)}</span>` : ''}`],
+  ['Худшие 5\u00a0%', (r) => fmtPct(r.growth?.worst, 0)],
+  ['Лучше USDT при росте BTC', (r) => growthWords(r.growth).usdt],
+  ['Лучше и USDT, и смеси', (r) => growthWords(r.growth).both],
+  ['Смесь с тем же риском', (r) => (r.growth ? `${fmtPct(r.growth.mixShare, 0)} BTC → ${fmtSigned(r.growth.mixGeo, 1)}` : '…')],
+  ['Среднее, год', (r) => fmtSigned(r.stratAnnual, 1)],
+  ['Медиана, год', (r) => fmtSigned(r.strategy?.annualMedian, 1)],
+  ['Циклов', (r) => (r.strategy ? String(r.strategy.cycles) : '—')],
+  ['Платят / нужно', paidCell],
+  ['Лимит, USDT', limitCell],
+];
+
+/** Таблица с обрезкой длинного хвоста и кнопкой «показать все». */
+function renderTable(key, table, columns, rows, rowClass = () => '') {
+  const all = columns.some((c) => c[2]) && !ui.cols[key] ? columns.filter((c) => c[2]) : columns;
+  const shown = ui.expanded[key] ? rows : rows.slice(0, ROW_PREVIEW);
+  setHtml(table.querySelector('thead'), `<tr>${all.map(([name]) => `<th>${name}</th>`).join('')}</tr>`);
+  setHtml(
+    table.querySelector('tbody'),
+    shown.length
+      ? shown.map((r) => `<tr class="${rowClass(r)}" data-product="${r.productId}">${all.map(([, fn]) => `<td>${fn(r)}</td>`).join('')}</tr>`).join('')
+      : `<tr><td colspan="${all.length}" class="muted">пусто</td></tr>`,
+  );
+  const more = document.querySelector(`[data-more="${key}"]`);
+  if (more) {
+    more.hidden = rows.length <= ROW_PREVIEW;
+    more.textContent = ui.expanded[key] ? `Свернуть до ${ROW_PREVIEW} строк` : `Показать все ${rows.length}`;
+  }
+  const cols = document.querySelector(`[data-cols="${key}"]`);
+  if (cols) cols.textContent = ui.cols[key] ? 'Только главные колонки' : `Все колонки: ${columns.length}`;
 }
 
 // ───────────────────────────────────────────────────────── отрисовка
 
-function renderDurationChips() {
-  const box = $('durations');
-  const list = [...new Set(state.products.map((p) => p.duration))].sort(
-    (a, b) => durationDays(a) - durationDays(b),
-  );
-  box.innerHTML = '';
-  // Подсказки к полю «срок той оферты» — из тех же продуктов: зашитый список
-  // сроков устаревал вместе с расписанием биржи.
-  const hints = $('conv-duration-list');
-  if (hints) {
-    hints.innerHTML = list
-      .map((d) => `<option value="${Number(durationDays(d).toFixed(4))}">${d}</option>`)
-      .join('');
-  }
-  for (const d of list) {
-    const b = document.createElement('button');
-    b.className = 'chip' + (ui.durations.includes(d) ? ' on' : '');
-    b.textContent = d;
-    b.style.borderColor = ui.durations.includes(d) ? durationColor(d, list) : '';
-    b.onclick = () => {
-      ui.durations = ui.durations.includes(d) ? ui.durations.filter((x) => x !== d) : [...ui.durations, d];
-      savePrefs();
-      renderDurationChips();
-      render();
-    };
-    box.append(b);
-  }
-  if (list.length) {
-    const all = document.createElement('button');
-    all.className = 'chip' + (ui.durations.length === 0 ? ' on' : '');
-    all.textContent = 'все';
-    all.onclick = () => {
-      ui.durations = [];
-      savePrefs();
-      renderDurationChips();
-      render();
-    };
-    box.prepend(all);
+/** Сохранённые сроки — к сегодняшним продуктам; рассчитавшиеся снимаются. */
+function syncTerms() {
+  const res = reviveTerms({ saved: ui.terms, legacy: ui.durations, products: state.products });
+  if (!res.ready) return;
+  if (res.dropped.length) state.termsDropped = res.dropped.map((k) => (k.startsWith('s:') ? k.slice(8).split('-').reverse().join('.') : k.replace(/^d:/, '')));
+  if (ui.durations.length || res.terms.length !== ui.terms.length) {
+    ui.terms = res.terms;
+    ui.durations = [];
+    savePrefs();
   }
 }
 
-function durationDays(text) {
-  const m = /^(\d+(?:\.\d+)?)([hd])$/i.exec(text || '');
-  if (!m) return 1e9;
-  return m[2].toLowerCase() === 'h' ? Number(m[1]) / 24 : Number(m[1]);
+function renderTerms() {
+  const list = listTerms(state.products);
+  const chip = (key, label, on) => `<button class="chip${on ? ' on' : ''}" data-term="${key}" aria-pressed="${on}">${label}</button>`;
+  setHtml($('durations'), chip('', 'все', !ui.terms.length) + list.map((t) => chip(t.key, t.label, ui.terms.includes(t.key))).join(''));
+  setHtml($('terms-note'), state.termsDropped.length ? `Снят с фильтра, на бирже его уже нет: ${state.termsDropped.join(', ')}` : '');
+  // Подсказки к полю «срок той оферты» — из тех же продуктов.
+  setHtml($('conv-duration-list'), list.map((t) => `<option value="${Number(t.days.toFixed(4))}">${t.label}</option>`).join(''));
 }
 
-function renderHead() {
-  const spotEl = $('spot');
-  spotEl.textContent = state.spot ? money2.format(state.spot) : '—';
-  spotEl.className = 'value' + (state.spotDir > 0 ? ' up' : state.spotDir < 0 ? ' down' : '');
-
+function renderHead(frame) {
+  $('spot').textContent = state.spot ? `${fmtUsd(state.spot)}${NB}$` : '—';
   const dot = $('ws-dot');
-  const text = $('ws-text');
   const age = state.lastQuoteAt ? (Date.now() - state.lastQuoteAt) / 1000 : null;
-  // Кружок в шапке отвечает не за соединение, а за пригодность цен: поток может
-  // быть открыт, а часть ставок уже пересчитана биржей. Оранжевый означает
-  // ровно это, и тогда подробности ждут в блоке статуса внизу страницы.
-  const stale = state.stale?.count ?? 0;
-  const optionsOld = Boolean(state.stale?.options);
-  if (state.wsStatus === 'open' && age != null && age < 30) {
-    dot.className = stale || optionsOld ? 'dot warn' : 'dot live';
-    text.textContent = optionsOld
-      ? 'опционы устарели'
-      : stale
-        ? `устарели ${stale} из ${state.stale.total}`
-        : `котировки живые · ${age.toFixed(0)} с назад`;
-  } else if (state.wsStatus === 'open') {
-    dot.className = stale || optionsOld ? 'dot warn' : 'dot';
-    text.textContent = stale ? `поток тих · устарели ${stale} из ${state.stale.total}` : 'поток тих';
-  } else {
-    dot.className = 'dot bad';
-    text.textContent = state.wsStatus.startsWith('reconnect')
-      ? `переподключение через ${state.wsStatus.split(':')[1]} с`
-      : state.wsStatus;
+  const { stale = 0, total = 0, options = false } = frame?.freshness ?? {};
+  let tone = '';
+  let text = 'котировок пока нет';
+  if (options) [tone, text] = ['warn', 'опционы устарели'];
+  else if (total && stale >= total) [tone, text] = ['bad', 'котировки устарели'];
+  else if (stale) [tone, text] = ['warn', `устарели ${stale} из ${total}`];
+  else if (age != null && age < 60 && total) [tone, text] = ['live', 'котировки живые'];
+  else if (age != null) [tone, text] = ['warn', 'поток молчит'];
+  dot.className = `dot ${tone}`;
+  $('ws-text').textContent = text;
+  const ends = state.products.map((p) => Number(p.subscribeEndAt)).filter((t) => t > Date.now());
+  $('closes').textContent = ends.length ? `окно закроется через ${fmtSpan((Math.min(...ends) - Date.now()) / MS_DAY)}` : '';
+}
+
+function renderHero(frame) {
+  const w = decisionWords(frame, ui);
+  // Пока запуск не закончен, «нет данных» — это загрузка, а не сбой.
+  const loading = frame.decision.state === 'wait' && !state.booted;
+  $('hero').dataset.tone = loading ? 'off' : w.tone;
+  $('d-status').textContent = loading ? 'Загружаются котировки' : w.status;
+  $('d-eye').textContent = w.eye;
+  $('d-big').textContent = loading ? '…' : w.big;
+  $('d-cap').textContent = loading ? '' : w.cap;
+  setHtml($('d-todo'), loading ? 'Идёт расчёт' : w.todo.join('<br>'));
+  $('d-act').textContent = loading ? '' : w.act;
+  const scale = scaleHtml(frame, ui);
+  $('scale-box').hidden = !scale;
+  if (scale) setHtml($('scale'), scale);
+  const list = facts(frame, ui, { rate: state.rate, histVol: frame.histVol });
+  setHtml($('facts'), loading ? '' : list.map((f) => `<div><h4>${f.name}</h4><b>${f.value}</b><p class="${f.warn ? 'warn' : ''}">${f.text}</p></div>`).join(''));
+}
+
+/** Переключатель задач и поля, которые относятся к выбранной. */
+function applyTask() {
+  for (const b of document.querySelectorAll('[data-task]')) b.setAttribute('aria-pressed', String(b.dataset.task === ui.task));
+  for (const el of document.querySelectorAll('[data-for]')) {
+    el.hidden = !el.dataset.for.split(' ').includes(ui.task) || (el.hasAttribute('data-dual') && !ui.convWasDual);
   }
 }
 
-/**
- * Подписи «почему эта карточка здесь» — каждая отдельной плашкой.
- *
- * В модели причины копятся в одну строку через « · », потому что там это
- * удобно проверять поиском подстроки. Одной плашкой такая склейка не рисуется:
- * у плашки `white-space: nowrap`, и «максимум доходности · лучшая цена риска»
- * оказывается шире карточки — верстка уезжала вправо вместе со всей таблицей
- * значений. Отдельные плашки переносятся сами.
- */
-function pickTags(row) {
-  return String(row.bestTag ?? '')
-    .split(' · ')
-    .filter(Boolean)
-    .map((t) => `<span class="tag pick">${t}</span>`);
-}
-
-/**
- * Мера «Риска за N дней» на карточке подписки другая, чем у P(конвертации):
- * траектории сценария с ростом BTC, а не цены опционов без дрейфа. На самой
- * карточке это не пишется — только во всплывающей подсказке.
- */
-function horizonRiskTitle() {
-  const g = state.scenarioInfo?.cagr;
-  return `мера — траектории сценария: рост BTC ${fmtPct(g, 1)} в год, волатильность по кривой опционов; P(конвертации) выше — без роста, по выбранной мере`;
-}
-
-function cardFor(row) {
-  const t = row.timing;
-  const closeIn = (t.subEnd - Date.now()) / MS_DAY;
-  const tags = [];
-  if (row.isVip) tags.push('<span class="tag vip">VIP</span>');
-  // Почему именно эта карточка попала в блок. Раньше все шесть были подряд с
-  // верхнего края фронта, и подпись была не нужна — но и осторожных вариантов
-  // там не было вовсе.
-  tags.push(...pickTags(row));
-  if (row.pareto) tags.push('<span class="tag good">Парето</span>');
-  tags.push(volTag(row));
-  if (!row.exactExpiry) tags.push('<span class="tag">σ интерп.</span>');
-  if (row.aprPercentile != null) {
-    const { p, sign, title } = percentileLabel(row);
-    const tone = p >= 75 ? 'good' : p <= 25 ? 'warn' : '';
-    tags.push(`<span class="tag ${tone}" title="${title}">${sign}${p}-й перцентиль</span>`);
-  }
-
-  return `
-    <article class="card${row.pareto ? ' pareto' : ''}" data-product="${row.productId}">
-      <div class="card-top">
-        <div class="apr">${fmtPct(row.aprEff, 1)}<small>эффективный · заявлен ${fmtPct(row.apy, 1)}</small></div>
-        <div class="tags">${tags.join('')}</div>
-      </div>
-      <dl class="kv">
-        <dt>Страйк</dt><dd>${fmtUsd(row.strike, 2)} <span class="muted">(${fmtSigned(row.moneyness, 2)})</span></dd>
-        <dt>Срок / блокировка</dt><dd>${row.duration} → ${fmtSpan(t.lockDays)}</dd>
-        <dt>Мёртвое время</dt><dd>${fmtSpan(t.idleDays)}</dd>
-        <dt>APR в непрерывном цикле</dt><dd>${fmtPct(row.aprChained, 2)}</dd>
-        <dt>P(конвертации)</dt><dd class="${row.pConv > 0.15 ? 'neg' : ''}">${fmtPct(row.pConv, 2)}</dd>
-        <dt>Потеря при конвертации</dt><dd>${fmtDepth(row, 'conditional')} <span class="muted">в среднем ${fmtDepth(row, 'expected', 3)}</span></dd>
-        <dt>Потеря в худших ${Math.round(STRESS_LEVEL * 100)}%</dt><dd class="${row.depth?.stress > 0 ? 'neg' : ''}">${fmtDepth(row, 'stress')}</dd>
-        <dt title="${horizonRiskTitle()}">Риск за ${ui.horizon} дней</dt><dd>${fmtPct(row.pHorizon, 1)}</dd>
-        <dt>Премия к опционам</dt><dd class="${cls(row.edgeApr)}">${fmtSigned(row.edgeApr, 1)}</dd>
-        <dt>Доход на сумму</dt><dd>${row.money ? fmtUsd(row.money.interest, 2) : '—'} USDT</dd>
-        <dt>Окно закроется</dt><dd>${fmtSpan(closeIn)}</dd>
-      </dl>
-    </article>`;
-}
-
-const BUY_COLUMNS = [
-  ['Срок', (r) => `${r.isVip ? '<span class="vip-badge">★</span> ' : ''}${r.duration}`, 'left'],
-  ['Страйк', (r) => `${fmtUsd(r.strike, 2)}${fmtLadderFlag(r)}`],
-  ['От спота', (r) => `<span class="muted">${fmtSigned(r.moneyness, 2)}</span>`],
-  ['APR заявл.', (r) => fmtPct(r.apy, 2)],
-  ['APR эфф.', (r) => `<b>${fmtPct(r.aprEff, 2)}</b>`],
-  ['APR в цикле', (r) => `<span class="muted">${fmtPct(r.aprChained, 2)}</span>`],
-  ['Перцентиль', (r) => fmtPercentile(r)],
-  ['Блокировка', (r) => fmtSpan(r.timing.lockDays)],
-  ['Мёртвое', (r) => `<span class="muted">${fmtSpan(r.timing.idleDays)}</span>`],
-  ['P рын.', (r) => fmtPct(r.pRN, 2)],
-  ['P ист. норм.', (r) => fmtHist(r)],
-  ['P раб.', (r) => `<b class="${r.pConv > 0.15 ? 'neg' : ''}">${fmtPct(r.pConv, 2)}</b>`],
-  ['P за гориз.', (r) => `<span class="muted">${fmtPct(r.pHorizon, 1)}</span>`],
-  ['Ожид. потеря', (r) => fmtDepth(r, 'expected', 3)],
-  ['Потеря при конв.', (r) => fmtDepth(r, 'conditional')],
-  [`Потеря в худших ${Math.round(STRESS_LEVEL * 100)}%`, (r) => `<span class="${r.depth?.stress > 0 ? 'neg' : 'muted'}">${fmtDepth(r, 'stress')}</span>`],
-  ['σ рынок', (r) => fmtPct(r.sigma, 1)],
-  ['σ оферты', (r) => fmtOfferVol(r)],
-  ['Премия σ', (r) => fmtVolEdge(r)],
-  ['Премия APR', (r) => `<span class="${cls(r.edgeApr)}">${fmtSigned(r.edgeApr, 1)}</span>`],
-  ['Ожид. чистый', (r) => `<span class="${cls(r.expNet)}">${fmtSigned(r.expNet, 1)}</span>`],
-  ['Доход, USDT', (r) => (r.money ? fmtUsd(r.money.interest, 2) : '—')],
-  ['BTC при конв.', (r) => (r.money ? fmtBtc(r.money.btcIfConverted) : '—')],
-  ['Лимит, USDT', (r) => fmtLimit(r)],
-  ['Котировка', (r) => fmtQuoteAge(r)],
-  ['Сеттлмент', (r) => fmtTime(r.timing.settle)],
-];
-
-/**
- * Стратегия до выбранной даты: обе оси на одном горизонте и на одних
- * траекториях. Медиана рядом со средним обязательна — распределение годовых
- * исходов BTC скошено, и одно среднее читается как обещание.
- */
-const STRATEGY_COLUMNS = [
-  ['Срок', (r) => `${r.isVip ? '<span class="vip-badge">★</span> ' : ''}${r.duration}`, 'left'],
-  ['Страйк', (r) => `${fmtUsd(r.strike, 2)}${fmtLadderFlag(r)}`],
-  ['От спота', (r) => `<span class="muted">${fmtSigned(r.moneyness, 2)}</span>`],
-  ['Закончить в BTC', (r) => `<b>${fmtPct(r.stratRisk, 1)}</b>`],
-  ['Геометрич. годовых', (r) => `<b class="${cls(r.stratGeo)}">${fmtSigned(r.stratGeo, 1)}</b>`],
-  ['Ожид. годовых', (r) => `<span class="${cls(r.stratAnnual)}">${fmtSigned(r.stratAnnual, 1)}</span>`],
-  ['Медиана годовых', (r) => `<span class="${cls(r.strategy?.annualMedian)}">${fmtSigned(r.strategy?.annualMedian, 1)}</span>`],
-  ['Циклов', (r) => (r.strategy ? String(r.strategy.cycles) : '—')],
-  ['Цикл', (r) => fmtSpan(r.timing.cycleDays)],
-  ['APR в цикле', (r) => `<span class="muted">${fmtPct(r.aprChained, 2)}</span>`],
-  ['P за сделку', (r) => `<span class="muted">${fmtPct(r.pConv, 2)}</span>`],
-  ['Ожид. потеря', (r) => fmtDepth(r, 'expected', 3)],
-  ['Премия σ', (r) => fmtVolEdge(r)],
-  ['Лимит, USDT', (r) => fmtLimit(r)],
-];
-
-const FRONTIER_COLUMNS = [
-  ['Срок', (r) => `${r.isVip ? '<span class="vip-badge">★</span> ' : ''}${r.duration}`, 'left'],
-  ['Страйк', (r) => `${fmtUsd(r.strike, 2)}${fmtLadderFlag(r)}`],
-  ['От спота', (r) => `<span class="muted">${fmtSigned(r.moneyness, 2)}</span>`],
-  ['P(конв)', (r) => `<b>${fmtPct(r.pConv, 2)}</b>`],
-  ['APR эфф.', (r) => `<b>${fmtPct(r.aprEff, 2)}</b>`],
-  ['APR в цикле', (r) => `<span class="muted">${fmtPct(r.aprChained, 2)}</span>`],
-  ['Прибавка APR', (r) => `<span class="${cls(r.gainApr)}">${fmtSigned(r.gainApr, 2)}</span>`],
-  ['Ценой риска', (r) => `<span class="muted">${fmtSigned(r.gainP, 2)}</span>`],
-  ['Цена шага', (r) => fmtMarginal(r.marginal)],
-  ['Премия σ', (r) => fmtVolEdge(r, 2)],
-  ['Доход, USDT', (r) => (r.money ? fmtUsd(r.money.interest, 2) : '—')],
-  ['Сеттлмент', (r) => fmtTime(r.timing.settle)],
-];
-
-/**
- * Предельная цена риска. Значение выше единицы означает, что шаг добавляет
- * больше процентных пунктов доходности, чем процентных пунктов риска.
- */
-function fmtMarginal(x) {
-  if (x == null || !Number.isFinite(x)) return '<span class="muted">—</span>';
-  const tone = x >= 2 ? 'pos' : x < 0.5 ? 'neg' : '';
-  return `<b class="${tone}">${x >= 100 ? '≫' : x.toFixed(2)}</b>`;
-}
-
-const EXIT_FRONT_COLUMNS = [
-  ['Срок', (r) => `${r.isVip ? '<span class="vip-badge">★</span> ' : ''}${r.duration}`, 'left'],
-  ['Страйк', (r) => `${fmtUsd(r.strike, 2)}${fmtLadderFlag(r)}`],
-  ['От спота', (r) => `<span class="muted">${fmtSigned(r.moneyness, 2)}</span>`],
-  ['Прибыль к выходу', (r) => `<b>${fmtSigned(r.profitAtExit, 2)}</b>`],
-  ['за один цикл', (r) => `<span class="muted">${fmtSigned(r.profitPct, 2)}</span>`],
-  ['Шанс выйти', (r) => `<b>${fmtPct(r.pExitHorizon, 1)}</b>`],
-  ['Циклов', (r) => (r.horizonInfo ? String(r.horizonInfo.cycles) : '—')],
-  ['Ждать', (r) => fmtSpan(r.expExitDays)],
-  ['Скорость выхода', (r) => `<span class="${cls(r.exitSpeed)}">${fmtPct(r.exitSpeed, 1)}</span>`],
-  ['Полное матожид.', (r) => `<b class="${cls(r.fullRate)}">${fmtSigned(r.fullRate, 1)}</b>`],
-  ['Медиана', (r) => `<span class="${cls(r.fullMedianRate)}">${fmtSigned(r.fullMedianRate, 1)}</span>`],
-  ['P за цикл', (r) => `<span class="muted">${fmtPct(r.pConv, 1)}</span>`],
-  ['Цикл', (r) => fmtSpan(r.timing.cycleDays)],
-  ['Прибавка', (r) => `<span class="${cls(r.gainProfit)}">${fmtSigned(r.gainProfit, 2)}</span>`],
-  ['Ценой шанса', (r) => `<span class="muted">${fmtSigned(r.costP == null ? null : -r.costP, 1)}</span>`],
-  ['Цена шага', (r) => fmtMarginal(r.marginal)],
-  ['APR в BTC', (r) => `<span class="muted">${fmtPct(r.aprEff, 1)}</span>`],
-  ['Сеттлмент', (r) => fmtTime(r.timing.settle)],
-];
-
-const SELL_COLUMNS = [
-  ['Срок', (r) => `${r.isVip ? '<span class="vip-badge">★</span> ' : ''}${r.duration}`, 'left'],
-  ['Страйк', (r) => `${fmtUsd(r.strike, 2)}${fmtLadderFlag(r)}`],
-  ['От спота', (r) => `<span class="muted">${fmtSigned(r.moneyness, 2)}</span>`],
-  ['APR заявл.', (r) => fmtPct(r.apy, 2)],
-  ['APR эфф.', (r) => `<b>${fmtPct(r.aprEff, 2)}</b>`],
-  ['APR в цикле', (r) => `<span class="muted">${fmtPct(r.aprChained, 2)}</span>`],
-  ['Блокировка', (r) => fmtSpan(r.timing.lockDays)],
-  ['P продажи', (r) => fmtPct(r.pConv, 2)],
-  ['Порог б/у', (r) => fmtUsd(r.breakeven, 2)],
-  ['Запас', (r) => `<span class="${cls(r.cushion)}">${fmtSigned(r.cushion, 2)}</span>`],
-  ['Выручка, USDT', (r) => fmtUsd(r.usdtIfSold, 2)],
-  ['Прибыль', (r) => `<span class="${cls(r.profitUsdt)}">${r.profitUsdt == null ? '—' : fmtUsd(r.profitUsdt, 2)}</span>`],
-  ['Прибыль, %', (r) => `<span class="${cls(r.profitPct)}">${fmtSigned(r.profitPct, 2)}</span>`],
-  ['Прибыль к выходу', (r) => `<span class="${cls(r.profitAtExit)}">${fmtSigned(r.profitAtExit, 2)}</span>`],
-  ['Шанс выйти', (r) => fmtPct(r.pExitHorizon, 1)],
-  ['Ждать', (r) => fmtSpan(r.expExitDays)],
-  ['Скорость выхода', (r) => `<span class="${cls(r.exitSpeed)}">${fmtPct(r.exitSpeed, 1)}</span>`],
-  ['Полное матожид.', (r) => `<span class="${cls(r.fullRate)}">${fmtSigned(r.fullRate, 1)}</span>`],
-  ['Премия σ', (r) => fmtVolEdge(r)],
-  ['Циклов до б/у', (r) => fmtRecovery(r.recovery)],
-  ['Сеттлмент', (r) => fmtTime(r.timing.settle)],
-];
-
-function renderTable(table, columns, rows, rowClass) {
-  const thead = table.querySelector('thead');
-  const tbody = table.querySelector('tbody');
-  thead.innerHTML = `<tr>${columns.map(([name]) => `<th>${name}</th>`).join('')}</tr>`;
-  if (!rows.length) {
-    tbody.innerHTML = `<tr><td colspan="${columns.length}" class="muted">нет доступных оферт при текущих фильтрах</td></tr>`;
-    return;
-  }
-  tbody.innerHTML = rows
-    .map(
-      (r) =>
-        `<tr class="${rowClass ? rowClass(r) : ''}" data-product="${r.productId}">${columns
-          .map(([, fn]) => `<td>${fn(r)}</td>`)
-          .join('')}</tr>`,
-    )
-    .join('');
-}
-
-/** Таблица с обрезкой длинного хвоста и кнопкой «показать все». */
-function renderLimitedTable(key, table, columns, rows, rowClass) {
-  const expanded = !!ui.expanded[key];
-  renderTable(table, columns, expanded ? rows : rows.slice(0, ROW_PREVIEW), rowClass);
-  const btn = document.querySelector(`[data-more="${key}"]`);
-  if (!btn) return;
-  btn.hidden = rows.length <= ROW_PREVIEW;
-  btn.textContent = expanded
-    ? `свернуть до ${ROW_PREVIEW} строк`
-    : `показать все ${rows.length} — сейчас видно ${Math.min(ROW_PREVIEW, rows.length)}`;
-}
-
-/**
- * Переключение постановки задачи. Панель обязана всегда показывать, в какой она
- * сейчас: ответы двух режимов на живых данных расходятся почти полностью, и
- * молча выбирать один за пользователя нельзя.
- */
-function applyMode() {
-  const strategy = ui.mode === 'strategy';
-  for (const btn of document.querySelectorAll('[data-mode]')) {
-    btn.classList.toggle('on', btn.dataset.mode === ui.mode);
-  }
-  $('best-panel').hidden = strategy;
-  $('frontier-panel').hidden = strategy;
-  $('strategy-panel').hidden = !strategy;
-  $('mode-note').innerHTML = strategy
-    ? `Считается стратегия целиком: оферта катается до первой конвертации, дальше биткоин держится ` +
-      `до конца горизонта. Доходность и риск измерены на одних и тех же <b>${ui.horizon} днях</b>, ` +
-      `поэтому сроки сравнимы между собой. Ставка следующих циклов — из сегодняшней лестницы по ` +
-      `удалению страйка от цены; страйк за краем лестницы или «в деньгах» не подписывается.`
-    : `Считается одна сегодняшняя покупка: годовая ставка на срок её блокировки против вероятности ` +
-      `конвертации на её собственном сеттлменте. Внутри одного срока это точный ответ; между сроками ` +
-      `помните, что доходность здесь поделена на время, а вероятность нет — соседний режим считает обе ` +
-      `оси на общем горизонте.`;
-}
-
-/** Синхронизация кнопок сворачивания с сохранённым состоянием. */
-function syncCollapse() {
-  for (const btn of document.querySelectorAll('[data-collapse]')) {
-    const key = btn.dataset.collapse;
-    const body = document.querySelector(`[data-body="${key}"]`);
-    if (!body) continue;
-    const off = !!ui.collapsed[key];
-    body.classList.toggle('collapsed', off);
-    btn.textContent = off ? 'развернуть' : 'свернуть';
-  }
-}
-
-function renderBuy(frame) {
-  const rows = frame.buy;
-  const best = frame.best;
-  if (best.length) {
-    $('best').innerHTML = best.map(cardFor).join('');
-  } else {
-    // Пустой блок бесполезен без числа: показываем, какой порог вообще достижим.
-    const ps = rows.map((r) => r.pConv).filter(Number.isFinite);
-    const min = ps.length ? Math.min(...ps) : null;
-    $('best').innerHTML =
-      `<div class="empty">При пороге ${fmtPct(ui.maxP, 1)} подходящих оферт нет.` +
-      (min == null
-        ? ' Данных для оценки риска пока нет.'
-        : ` Самая осторожная оферта на рынке сейчас — ${fmtPct(min, 2)}: лестница страйков Bybit по BTC узкая, дальше спота она не уходит.`) +
-      '</div>';
-  }
-
-  if (!state.ladderProduct && best.length) state.ladderProduct = best[0].productId;
-
-  const sorted = sortRows(rows);
-  const laddered = rows.filter((r) => r.laddered).length;
-  $('buy-count').innerHTML =
-    `${rows.length} оферт · ${new Set(rows.map((r) => r.productId)).size} продуктов` +
-    (ui.vip ? ' · VIP включены' : ' · только общедоступные') +
-    (laddered
-      ? ` · <span class="flag">⚠</span> ${laddered}: у этих оферт в той же лестнице есть страйк дальше от рынка, ` +
-        'который платит не меньше — то есть строго безопаснее и не хуже по доходности'
-      : '');
-  // Приглушены протухшие и те, что хуже бездействия: в режиме подписки — ниже
-  // альт. ставки, в режиме стратегии — дешевле USDT за горизонт.
-  const strategyMode = ui.mode === 'strategy';
-  // Подсветка — фронт того режима, который на экране.
-  renderLimitedTable('buy', $('buy-table'), BUY_COLUMNS, sorted, (r) =>
-    [
-      (strategyMode ? r.stratPareto : r.pareto) ? 'pareto' : '',
-      isStale(r) || (strategyMode ? r.stratBelowUsdt : r.belowAlt) ? 'dim' : '',
-    ]
-      .filter(Boolean)
-      .join(' '),
-  );
-  renderAnchors(frame.anchors);
-  renderFrontier(frame);
-
-  const strategy = strategyMode ? renderStrategy(frame) : null;
-  const durations = [...new Set(state.products.map((p) => p.duration))].sort((a, b) => durationDays(a) - durationDays(b));
-  if (strategy) {
-    $('scatter-title').textContent = 'Геометрическая стоимость стратегии против риска остаться в BTC';
-    $('scatter-hint').textContent =
-      `обе оси на горизонте ${ui.horizon} дней и на одних траекториях; линией — фронт Парето`;
-    // Ось Y обязана быть той же, по которой построен фронт, а это геометрическая
-    // стоимость. С арифметической линия фронта шла бы немонотонно, и фоновые
-    // точки оказывались бы выше неё — глазами это читалось бы как ошибка отбора,
-    // хотя отбор верен, а врал график.
-    scatterChart($('scatter'), rows, {
-      durations,
-      onHover: showTip,
-      xKey: 'stratRisk',
-      yKey: 'stratGeo',
-      frontKey: 'stratPareto',
-      xLabel: `шанс закончить ${ui.horizon} дней в биткоине`,
-      yLabel: 'геометрическая годовая стоимость',
-      showThreshold: false,
-    });
-  } else {
-    $('scatter-title').textContent = 'Доходность против риска на сеттлменте';
-    $('scatter-hint').textContent = 'эффективный APR и вероятность конвертации этой покупки; линией — фронт Парето';
-    scatterChart($('scatter'), rows, { durations, maxP: ui.maxP, onHover: showTip });
-  }
-
-  const ladderRows = rows.filter((r) => r.productId === state.ladderProduct);
-  const p = state.products.find((x) => x.productId === state.ladderProduct);
-  ladderChart($('ladder'), ladderRows, {
-    title: p ? `${p.duration}${p.isVipProduct ? ' · VIP' : ''} · Buy Low` : '',
-    onHover: showTip,
-  });
-}
-
-/**
- * Режим «Стратегия до выбранной даты»: обе оси на одном горизонте.
- *
- * Возвращает результат расчёта, чтобы вызывающий знал, чем рисовать рассеяние.
- */
-function renderStrategy(frame) {
-  const H = frame.horizonDays;
-  const res = frame.strategy;
-  const note = $('strategy-note');
-  const hint = $('strategy-hint');
-  hint.innerHTML =
-    `капитал катает один и тот же страйк, пока цена не уйдёт ниже него; после конвертации биткоин ` +
-    `держится до конца горизонта. Ставка следующих циклов — из сегодняшней лестницы по удалению ` +
-    `страйка от цены; за краем лестницы подписки нет, деньги лежат под альт. ставку. Обе оси — на ` +
-    `${H} днях и одних траекториях`;
-
-  if (!res || !res.rows.length) {
-    $('strategy-best').innerHTML =
-      '<div class="empty">история цен ещё не загрузилась или горизонт короче цикла всех оферт</div>';
-    note.textContent = '';
-    renderLimitedTable('strategy', $('strategy-table'), STRATEGY_COLUMNS, []);
-    return res;
-  }
-
-  const sc = res.scenario;
-  // Два конца кривой: ближайшая неделя и вторая половина горизонта. Брать
-  // фиксированные 90 дней нельзя — на горизонте 90 участок выродился бы в точку.
-  const near = state.varCurve ? forwardVol(state.varCurve, 0, Math.min(7, H / 2) / 365) : null;
-  const far = state.varCurve ? forwardVol(state.varCurve, H / 2 / 365, H / 365) : null;
-  note.innerHTML =
-    `<b>Предпосылки.</b> Рост центральной линии BTC <b>${fmtPct(sc?.cagr, 1)}</b>` +
-    (state.scenarioInfo?.typed
-      ? ' (задан вами)'
-      : ` (среднее дневного логарифмического прироста за всю историю ряда — одно и то же число на любом
-          горизонте; поле «Рост BTC» пусто)`) +
-    `. Волатильность взята не одним числом, а рыночной кривой: рынок опционов оценивает ближайшую неделю в ` +
-    `<b>${fmtPct(near, 0)}</b>, а вторую половину горизонта в <b>${fmtPct(far, 0)}</b>, тогда как ` +
-    `реализованная за пять лет — ${fmtPct(sc?.histVol, 0)}. Разброс траекторий к каждой дате равен тому, ` +
-    `что рынок ждёт именно до этой даты, и все оферты считаются на одном наборе траекторий.<br />` +
-    `<b>Базы сравнения на тех же траекториях:</b> держать USDT — <b>${fmtPct(res.usdtGeo, 2)}</b> геометрических ` +
-    `(строки дешевле на фронт не попадают), ` +
-    `держать BTC — <b>${fmtSigned(res.btcAnnualGeo, 1)}</b> геометрических, <b>${fmtSigned(res.btcAnnual, 1)}</b> в среднем, ` +
-    `<b>${fmtSigned(res.btcAnnualMedian, 1)}</b> по медиане. Фронт строится по <b>геометрическому</b>: именно оно ` +
-    `складывается по периодам, если политику повторять. Среднее отвечает на другой вопрос — сколько даст один ` +
-    `эпизод малой долей капитала, — и на скошенном распределении задаётся правым хвостом.` +
-    (sc
-      ? ` Оценка построена по ${sc.paths} траекториям ряда ${SERIES_NAME[sc.series] || sc.series}, ` +
-        `около ${Math.round(sc.independent ?? 0)} независимых наблюдений на горизонт.`
-      : '') +
-    ` Лестница ставок — сегодняшняя, как функция удаления страйка от цены; обратная нога Sell High после ` +
-    `конвертации консервативно не учитывается.`;
-
-  // Карточки отобраны в model.js (pickStrategyCards): самый осторожный, самый
-  // доходный, наименьшая недоплата и равномерный срез фронта.
-  const byRisk = [...res.rows].sort((a, b) => a.stratRisk - b.stratRisk);
-  $('strategy-best').innerHTML = (frame.strategyCards ?? []).map(strategyCardFor).join('');
-
-  renderLimitedTable('strategy', $('strategy-table'), STRATEGY_COLUMNS, byRisk);
-  return res;
-}
-
-const SERIES_NAME = { 60: '1ч', 240: '4ч', D: '1д' };
-
-function strategyCardFor(row) {
-  const s = row.strategy;
-  const tags = [];
-  if (row.isVip) tags.push('<span class="tag vip">VIP</span>');
-  tags.push(...pickTags(row));
-  tags.push(volTag(row));
-
-  return `
-    <article class="card${row.stratPareto ? ' pareto' : ''}" data-product="${row.productId}">
-      <div class="card-top">
-        <div class="apr">${fmtSigned(row.stratGeo, 1)}<small>геометрических годовых · ожидаемых ${fmtSigned(row.stratAnnual, 1)} · медиана ${fmtSigned(s?.annualMedian, 1)}</small></div>
-        <div class="tags">${tags.join('')}</div>
-      </div>
-      <dl class="kv">
-        <dt>Страйк</dt><dd>${fmtUsd(row.strike, 2)} <span class="muted">(${fmtSigned(row.moneyness, 2)})</span></dd>
-        <dt>Закончить в BTC</dt><dd class="${row.stratRisk > 0.5 ? 'neg' : ''}">${fmtPct(row.stratRisk, 1)}</dd>
-        <dt>Срок / цикл</dt><dd>${row.duration} → ${fmtSpan(row.timing.cycleDays)}</dd>
-        <dt>Циклов за горизонт</dt><dd>${s ? s.cycles : '—'}${s?.tailDays > 0.5 ? ` <span class="muted">+ ${fmtSpan(s.tailDays)} хвоста</span>` : ''}</dd>
-        <dt>APR в цикле</dt><dd>${fmtPct(row.aprChained, 2)}</dd>
-        <dt>Ожид. потеря на конверсии</dt><dd>${fmtDepth(row, 'expected', 3)}</dd>
-        <dt>Премия к опционам</dt><dd class="${cls(row.edgeApr)}">${fmtSigned(row.edgeApr, 1)}</dd>
-      </dl>
-    </article>`;
-}
-
-function sellCardFor(row, mode) {
-  const tags = [];
-  if (row.isVip) tags.push('<span class="tag vip">VIP</span>');
-  // Ярлык называет, на какой именно вопрос отвечает эта карточка. Без него блок
-  // с заголовком «Оптимальный выход» показывал шесть чисел без объяснения, какое
-  // из них чем лучше, а собственная шапка блока называла седьмое.
-  tags.push(...pickTags(row));
-  if (row.sellPareto || row.waitPareto) tags.push('<span class="tag good">Парето</span>');
-  tags.push(
-    row.profitable
-      ? `<span class="tag good">запас ${fmtSigned(row.cushion, 2)}</span>`
-      : '<span class="tag warn">ниже безубытка</span>',
-  );
-
-  return `
-    <article class="card${row.sellPareto || row.waitPareto ? ' pareto' : ''}" data-product="${row.productId}">
-      <div class="card-top">
-        <div class="apr">${
-          mode === 'exit'
-            ? `${fmtSigned(row.profitAtExit, 2)}<small>прибыль к моменту выхода · за один цикл ${fmtSigned(row.profitPct, 2)}</small>`
-            : `${fmtPct(row.aprEff, 1)}<small>эффективный · заявлен ${fmtPct(row.apy, 1)}</small>`
-        }</div>
-        <div class="tags">${tags.join('')}</div>
-      </div>
-      <dl class="kv">
-        <dt>Страйк</dt><dd>${fmtUsd(row.strike, 2)} <span class="muted">(${fmtSigned(row.moneyness, 2)})</span></dd>
-        <dt>Порог безубытка</dt><dd>${fmtUsd(row.breakeven, 2)}</dd>
-        <dt>Срок / блокировка</dt><dd>${row.duration} → ${fmtSpan(row.timing.lockDays)}</dd>
-        <dt>P(продажи)</dt><dd>${fmtPct(row.pConv, 2)}</dd>
-        ${
-          mode === 'exit'
-            ? `<dt>Шанс выйти</dt><dd>${fmtPct(row.pExitHorizon, 1)} за ${ui.horizon} дней</dd>
-               <dt>Ожидание выхода</dt><dd>${fmtSpan(row.expExitDays)}</dd>
-               <dt>Скорость выхода</dt><dd class="${cls(row.exitSpeed)}">${fmtPct(row.exitSpeed, 1)} годовых</dd>
-               <dt>Полное матожидание</dt><dd class="${cls(row.fullRate)}">${fmtSigned(row.fullRate, 1)} <span class="muted">медиана ${fmtSigned(row.fullMedianRate, 1)}</span></dd>
-               <dt>Прибыль</dt><dd class="${cls(row.profitUsdt)}">${row.profitUsdt == null ? '—' : fmtUsd(row.profitUsdt, 2)}</dd>`
-            : `<dt>Циклов до безубытка</dt><dd>${fmtRecovery(row.recovery)}</dd>
-               <dt>Прирост BTC за срок</dt><dd>${fmtPct(row.i, 3)}</dd>`
-        }
-      </dl>
-    </article>`;
-}
-
-const ANCHOR_META = {
-  market: {
-    title: 'Лучшая цена риска',
-    // Когда лучшая премия всё равно отрицательна, это не выгода, а недоплата.
-    negTitle: 'Наименьшая недоплата',
-    key: 'volEdge',
-    hint: 'премия оферты против цены опциона на тот же риск с той же датой экспирации. Единственный критерий, которому не нужны ваши предпочтения',
-  },
-  money: {
-    title: 'Лучшая премия в деньгах',
-    negTitle: 'Наименьшая недоплата в деньгах',
-    key: 'edgeApr',
-    hint: 'та же премия, но выраженная в годовой доходности на вложенный капитал, а не в пунктах волатильности. Учитывает, сколько мисприсинг стоит в деньгах и как долго заперты средства',
-  },
-  expected: {
-    title: 'Лучшее матожидание',
-    key: 'expNet',
-    hint: 'процент минус ожидаемая потеря на конвертации. Считается по той же серии, из которой взята рабочая вероятность: раньше вероятность бралась из нормированного мира, а потеря — из сырого, и одна карточка описывала два разных рынка',
-  },
-  yield: {
-    title: 'Максимум доходности',
-    key: 'aprEff',
-    hint: 'осмысленно, если конвертация вас устраивает: страйк — цена, по которой вы и так готовы купить BTC',
-  },
-};
-
-function renderAnchors(anchors) {
-  const box = $('anchors');
-  const cards = [];
-  for (const [id, meta] of Object.entries(ANCHOR_META)) {
-    const a = anchors[id];
-    if (!a) continue;
-    const r = a.row;
-    const d = a.dominator;
-    cards.push(`
-      <article class="anchor" data-product="${r.productId}">
-        <div class="anchor-title"${
-          d
-            ? ` title="Вне фронта Парето: ${d.duration} со страйком ${fmtUsd(d.strike, 2)} даёт ${fmtPct(d.aprEff, 1)} против ${fmtPct(r.aprEff, 1)} при вероятности ${fmtPct(d.pConv, 2)} против ${fmtPct(r.pConv, 2)}. Якорь всё равно осмыслен: его страйк глубже, и при конвертации BTC достаётся дешевле."`
-            : ''
-        }>${meta.negTitle && a.value < 0 ? meta.negTitle : meta.title}${d ? ' <span class="muted">(вне фронта Парето)</span>' : ''}</div>
-        <div class="anchor-value">${
-          meta.key === 'volEdge' || meta.key === 'edgeApr' ? fmtSigned(a.value, 2) : fmtPct(a.value, 1)
-        }${a.belowAlt ? `<small>ниже альт. ставки ${fmtPct(a.riskFree, 2)}</small>` : ''}</div>
-        <div class="anchor-line">
-          ${r.duration}${r.isVip ? ' · VIP' : ''} · страйк <b>${fmtUsd(r.strike, 2)}</b> (${fmtSigned(r.moneyness, 2)})
-        </div>
-        <div class="anchor-line muted">
-          APR эфф. ${fmtPct(r.aprEff, 1)} · в цикле ${fmtPct(r.aprChained, 1)} · P(конв) ${fmtPct(r.pConv, 2)}
-        </div>
-        <div class="anchor-hint">${meta.hint}</div>
-      </article>`);
-  }
-  box.innerHTML = cards.join('') || '<div class="empty">нет данных для оценки</div>';
-}
-
-function renderFrontier(frame) {
-  const rf = frame.riskFree ?? 0;
-  const steps = frame.frontier;
-  // Оферты ниже альтернативной ставки на фронт не допускаются вовсе: их
-  // доминирует «держать USDT» — точка фронта при нулевом риске.
-  renderLimitedTable('frontier', $('frontier-table'), FRONTIER_COLUMNS, steps, (r) =>
-    r.pConv <= ui.maxP ? 'within' : '',
-  );
-
-  const note = $('frontier-note');
-  if (steps.length < 2) {
-    note.textContent = '';
-    return;
-  }
-  // Выпуклость фронта — не косметика, а причина, по которой «оптимума вообще»
-  // не существует: при растущей отдаче на риск любое линейное предпочтение
-  // выбирает край, а не середину.
-  // Выпуклость проверяем по половинам фронта, а не по крайним шагам:
-  // отдельные шаги сильно скачут, когда на фронт входит продукт другого срока.
-  const mid = Math.floor(steps.length / 2);
-  const slope = (from, to) => {
-    const dP = to.pConv - from.pConv;
-    return dP > 1e-9 ? (to.aprEff - from.aprEff) / dP : null;
-  };
-  const lower = slope(steps[0], steps[mid]);
-  const upper = slope(steps[mid], steps[steps.length - 1]);
-  const rising = lower != null && upper != null && upper > lower;
-  const withinCount = steps.filter((r) => r.pConv <= ui.maxP).length;
-  const belowRf = frame.buy.filter((r) => r.belowAlt && !isStale(r)).length;
-  note.innerHTML =
-    `Строк на фронте: <b>${steps.length}</b>, внутри вашего порога ${fmtPct(ui.maxP, 1)} — <b>${withinCount}</b> (подсвечены). ` +
-    (belowRf ? `Ещё <b>${belowRf}</b> оферт платят меньше альт. ставки ${fmtPct(rf, 2)} — на фронт не допускаются. ` : '') +
-    (rising
-      ? 'Фронт сейчас выпуклый: отдача на риск с ростом вероятности не падает, а растёт. ' +
-        'Это значит, что «оптимальной середины» не существует — любое постоянное отношение к риску ' +
-        'выбирает один из краёв, и порог остаётся честным способом сказать, где ваш край.'
-      : 'Отдача на риск убывает с ростом вероятности: шаги в правой части фронта дают всё меньше ' +
-        'доходности за тот же прирост риска, и останавливаться разумно там, где «цена шага» падает.');
-}
-
-const EXIT_ANCHOR_META = {
-  full: {
-    title: 'Лучшее полное матожидание',
-    hint: 'обе ветви сразу: и продажа, если она состоялась, и остаток в биткоине, если нет. Отвечает на вопрос «стоило ли вообще продавать колл», а не «когда я выйду». Максимум этой величины к осям фронта не монотонен и лежать на нём не обязан',
-  },
-  median: {
-    title: 'Лучший типичный исход',
-    hint: 'медиана тех же двух ветвей. Со средним расходится тем сильнее, чем длиннее правый хвост биткоина: среднее задают редкие сильные росты, медиану — то, что случается обычно',
-  },
-  market: {
-    title: 'Лучшая цена риска',
-    negTitle: 'Наименьшая недоплата',
-    hint: 'насколько ставка оферты отличается от цены колла с той же датой экспирации, в пунктах волатильности. Единственная величина здесь, которой не нужны ваши предпочтения',
-  },
-};
-
-/**
- * Якоря блока выхода.
- *
- * Карточки живут по правилу «только фронт», и это правильно: показанная там
- * оферта не должна быть хуже другой показанной сразу по прибыли и по шансу
- * выйти. Но два содержательных ответа этому правилу не подчиняются, потому что
- * считают обе ветви сразу, а фронт — только ветвь выхода. Их место здесь.
- */
-function renderExitAnchors(anchors) {
-  const box = $('exit-anchors');
-  if (!box) return;
-  const H = Number(ui.horizon) || 90;
-  const cards = [];
-  for (const [id, meta] of Object.entries(EXIT_ANCHOR_META)) {
-    const a = anchors[id];
-    if (!a) continue;
-    const r = a.row;
-    const d = a.dominator;
-    cards.push(`
-      <article class="anchor" data-product="${r.productId}">
-        <div class="anchor-title"${
-          d
-            ? ` title="Вне фронта выхода: ${d.duration} со страйком ${fmtUsd(d.strike, 2)} даёт прибыль ${fmtSigned(d.profitAtExit, 2)} против ${fmtSigned(r.profitAtExit, 2)} при шансе выйти ${fmtPct(d[a.axis], 1)} против ${fmtPct(r[a.axis], 1)}. Якорь всё равно осмыслен: он отвечает на вопрос об обеих ветвях, а фронт считает только ветвь выхода."`
-            : ''
-        }>${meta.negTitle && a.value < 0 ? meta.negTitle : meta.title}${d ? ' <span class="muted">(вне фронта выхода)</span>' : ''}</div>
-        <div class="anchor-value ${cls(a.value)}">${fmtSigned(a.value, 1)}</div>
-        <div class="anchor-line">
-          ${r.duration}${r.isVip ? ' · VIP' : ''} · страйк <b>${fmtUsd(r.strike, 2)}</b> (${fmtSigned(r.moneyness, 2)})
-        </div>
-        <div class="anchor-line muted">
-          прибыль к выходу ${fmtSigned(r.profitAtExit, 2)} · шанс выйти ${fmtPct(r.pExitHorizon, 1)} за ${H} дн · скорость ${fmtPct(r.exitSpeed, 1)}
-        </div>
-        <div class="anchor-hint">${meta.hint}</div>
-      </article>`);
-  }
-  box.innerHTML = cards.join('') || '<div class="empty">безубыточных оферт нет — якорям не из чего выбирать</div>';
-}
-
-/** Полный фронт выхода: все неулучшаемые оферты и цена каждого шага по нему. */
-function renderExitFrontier(frame) {
-  const analyzed = frame.analyzed;
-  const steps = frame.exitFront;
-  const H = frame.horizonDays;
-  renderExitAnchors(frame.exitAnchors);
-  renderLimitedTable('exitfront', $('exit-front-table'), EXIT_FRONT_COLUMNS, steps, (r) =>
-    r.laddered ? 'dim' : '',
-  );
-
-  $('exit-front-hint').innerHTML =
-    `все неулучшаемые оферты выхода от самого вероятного к самому дорогому. Ось риска здесь — ` +
-    `<b>шанс выйти за ${H} дней</b>, если крутить одну и ту же оферту, а не вероятность за один цикл: ` +
-    `47% за 55 дней и 41% за 237 дней — величины несравнимые, и фронт по ним механически вытаскивал бы ` +
-    `наверх самые длинные продукты. Частота берётся по историческим траекториям, поэтому зависимость ` +
-    `соседних циклов учтена: формула независимых попыток завышает шанс выхода на 10–22 процентных пункта. ` +
-    `Ось прибыли — <b>накопленная к фактическому циклу выхода</b>: если продажа случилась на пятом цикле, ` +
-    `процент в биткоине начислялся пять раз, а не один. «Скорость выхода» приведена к полному горизонту ` +
-    `${H} дней, а не к длине одного цикла, иначе продукт с единственным сеттлментом внутри горизонта ` +
-    `делился бы на меньшее число и выглядел быстрее остальных. Шанс выйти и стоимость — по траекториям ` +
-    `сценария; переключатель меры на них не влияет`;
-
-  const note = $('exit-front-note');
-  if (!steps.length) {
-    note.textContent = '';
-    return;
-  }
-  const info = steps.find((r) => r.horizonInfo)?.horizonInfo;
-  // Не рассчитываются ни разу — по числу сеттлментов внутри горизонта, а не по
-  // нулевому шансу: ноль бывает и у оферты, до страйка которой цена не дошла.
-  const locked = analyzed.filter((r) => r.profitable && r.horizonInfo?.cycles === 0).length;
-  const base = analyzed.baseline;
-  note.innerHTML =
-    // База обязана стоять рядом с якорями матожидания: сами по себе «+8.5%» и
-    // «+33.4%» ничего не говорят, вопрос всегда в том, лучше ли это бездействия.
-    (base
-      ? `Отсчёт для двух якорей матожидания — <b>ничего не делать</b>: держать биткоин те же ${H} дней даёт
-         <b class="${cls(base.holdRate)}">${fmtSigned(base.holdRate, 1)}</b> в среднем и
-         <b class="${cls(base.holdMedianRate)}">${fmtSigned(base.holdMedianRate, 1)}</b> по медиане на тех же траекториях.
-         Продажа колла обрезает правый хвост, поэтому по среднему она проигрывает почти всегда, а выигрывает по медиане. `
-      : '') +
-    `Строк на фронте: <b>${steps.length}</b>.` +
-    (locked
-      ? ` Ещё <b>${locked}</b> безубыточных оферт не попали в него вовсе: до их первого сеттлмента
-         больше ${H} дней, то есть за горизонт они не рассчитываются ни разу.`
-      : '') +
-    (info
-      ? ` Оценка построена по ${info.n} историческим траекториям, около ${Math.round(info.independent ?? 0)}
-         независимых наблюдений на горизонт.`
-      : '') +
-    ` Колонка «цена шага» показывает, сколько процентных пунктов прибыли добавляет отказ от одного
-      процентного пункта шанса выйти.`;
-}
-
-function renderSell(frame) {
-  const info = conversionBasis();
+function renderTask(frame) {
   const line = $('basis-line');
-  const qty = Number(ui.convQty) || 0;
-
-  if (!info || !frame.analyzed) {
-    line.innerHTML =
-      'Введите цену покупки BTC — появится себестоимость, порог безубытка и подобранные оферты Sell High.';
-    $('best-sell').innerHTML = '';
-    $('best-sell-head').innerHTML = '';
-    renderLimitedTable('sell', $('sell-table'), SELL_COLUMNS, []);
-    return;
+  const info = ui.task === 'sell' ? conversionBasis() : null;
+  line.hidden = !info;
+  if (info) {
+    const gap = state.spot ? state.spot / info.basis - 1 : null;
+    line.textContent = `BTC достался по ${fmtUsd(info.basis)}${info.note ? ` (${info.note})` : ''}` + (gap == null ? '' : `, сейчас цена ${gap < 0 ? 'ниже' : 'выше'} на ${fmtPct(Math.abs(gap), 1)}.`);
   }
+  if (ui.task === 'park') return setHtml($('task-body'), parkHtml(frame, ui));
+  if (ui.task === 'buy') return setHtml($('task-body'), buyHtml(frame, ui, state.spot));
+  // Продажа с ценой покупки считается по траекториям: пока слой не готов, на
+  // экране остаётся прошлый ответ этой же задачи.
+  if (frame.ready || !frame.basis || state.taskShown !== `sell|${frame.basis}|${ui.horizon}`) setHtml($('task-body'), sellHtml(frame, ui, state.spot));
+  if (frame.ready) state.taskShown = `sell|${frame.basis}|${ui.horizon}`;
+  return undefined;
+}
 
-  const analyzed = frame.analyzed;
-  const profitable = analyzed.filter((r) => r.profitable);
-  // Разрыв считаем относительно себестоимости, а не наоборот: «рынок на 68%
-  // ниже себестоимости» — это утверждение о том, сколько недостаёт до выхода,
-  // тогда как обратное отношение даёт бессмысленные сотни процентов.
-  const gap = state.spot && info.basis > 0 ? state.spot / info.basis - 1 : null;
+function renderSettings() {
+  const v = vipNow();
+  $('vip').checked = v.on;
+  $('vip-note').textContent = v.auto ? '— пятница, открыты всем' : v.friday && !v.on ? '— сегодня открыты всем, выключены вами' : '';
+  const own = [
+    ui.horizon !== '90' ? `горизонт ${ui.horizon} дней` : '',
+    v.on ? (v.auto ? 'VIP открыты: пятница' : 'VIP включены') : '',
+    ui.rfOpp !== '' ? `ставка ${fmtPct(Number(ui.rfOpp) / 100, 2)}` : '',
+    ui.cagr !== '' ? `рост BTC ${fmtPct(Number(ui.cagr) / 100, 1)}` : '',
+    ui.measure !== 'max' ? 'своя мера вероятности' : '',
+    ui.terms.length ? `сроки: ${ui.terms.length}` : '',
+  ].filter(Boolean);
+  $('settings-note').textContent = own.length ? `— ${own.join(', ')}` : '';
+  $('cagr').placeholder = state.scenarioInfo?.auto != null ? `авто: ${fmtUsd(state.scenarioInfo.auto * 100, 2)}` : 'авто';
+  $('rf-opp').placeholder = state.rate && state.rate.source !== 'typed' ? `авто: ${fmtUsd(state.rate.rate * 100, 2)}` : 'авто';
+}
 
-  // Отбор карточек считается ДО шапки, и шапка берёт свою оферту прямо из него.
-  // Раньше оба места искали максимум скорости выхода независимо: шапка по всем
-  // безубыточным, карточки — равномерным срезом фронта. Совпадение получалось
-  // случайно и на живых данных регулярно не получалось. Теперь расхождение
-  // невозможно по построению, а не по рассуждению.
-  const best = frame.bestSell;
-  const headline =
-    best.mode === 'exit' ? best.rows.find((r) => (r.bestTag ?? '').includes('быстрее всего')) : null;
+// ───────────────────────────────────────────────────────── фронты и стратегия
 
-  line.innerHTML = `
-    Себестоимость: <b>${fmtUsd(info.basis, 2)}</b> USDT за BTC${qty > 0 ? ` · позиция <b>${fmtBtc(qty)}</b> BTC на <b>${fmtUsd(qty * info.basis, 2)}</b> USDT` : ''}.
-    <span class="muted">${info.note}</span><br />
-    Рынок сейчас <b>${fmtUsd(state.spot, 2)}</b> —
-    ${gap == null ? '' : gap < 0 ? `<span class="neg">на ${fmtPct(-gap, 2)} ниже себестоимости</span>` : `<span class="pos">на ${fmtPct(gap, 2)} выше себестоимости</span>`}.
-    Безубыточных оферт: <b>${profitable.length}</b> из ${analyzed.length}.
-    ${(() => {
-      if (!profitable.length) {
-        return 'Ни одна оферта не выводит в USDT без убытка — смотрите строку «циклов до безубытка»: процент в BTC постепенно закрывает разрыв.';
-      }
-      // Безубыточные есть, но ни одна не выводит в USDT за горизонт: ниже —
-      // режим ожидания, и сводка не должна ему противоречить.
-      if (best.mode !== 'exit') {
-        return profitable.some((r) => !isStale(r)) ? `Ни одна из них не выводит в USDT за ${ui.horizon} дней.` : '';
-      }
-      // Сводка обязана называть ту же оферту, что и отбор ниже, — и теперь берёт
-      // её оттуда буквально, а не ищет заново по своему критерию.
-      if (!headline) return '';
-      const base = analyzed.baseline;
-      return (
-        `Быстрее всех выводит в безубыток страйк <b>${fmtUsd(headline.strike, 2)}</b> — карточка ` +
-        `с ярлыком «быстрее всего в безубыток»: прибыль ` +
-        `<b>${fmtSigned(headline.profitAtExit, 2)}</b> к моменту выхода с шансом <b>${fmtPct(headline.pExitHorizon, 1)}</b> ` +
-        `за ${ui.horizon} дней, ожидание <b>${fmtSpan(headline.expExitDays)}</b> — это <b>${fmtPct(headline.exitSpeed, 1)}</b> годовых ` +
-        `по ветви выхода.<br />` +
-        // Скорость выхода считает только желанную ветвь и потому всегда
-        // положительна. Полное матожидание считает обе и отвечает на другой
-        // вопрос: стоило ли вообще продавать колл вместо того, чтобы просто ждать.
-        `Полное матожидание этой же оферты по обеим ветвям — <b class="${cls(headline.fullRate)}">${fmtSigned(headline.fullRate, 1)}</b> годовых ` +
-        `(медиана ${fmtSigned(headline.fullMedianRate, 1)})` +
-        (base
-          ? `, тогда как просто держать биткоин те же ${ui.horizon} дней дало бы ` +
-            `<b class="${cls(base.holdRate)}">${fmtSigned(base.holdRate, 1)}</b> в среднем и ` +
-            `<b class="${cls(base.holdMedianRate)}">${fmtSigned(base.holdMedianRate, 1)}</b> по медиане. ` +
-            `Разница — цена обрезанного верха: она и есть плата за возможность выйти.`
-          : '.')
+function applyMode() {
+  for (const b of document.querySelectorAll('[data-mode]')) b.setAttribute('aria-pressed', String(b.dataset.mode === ui.mode));
+  const strategy = ui.mode === 'strategy';
+  $('best-panel').hidden = strategy;
+  $('strategy-panel').hidden = !strategy;
+  $('mode-note').textContent = strategy
+    ? `Одна и та же оферта повторяется, пока цена не уйдёт ниже страйка; дальше BTC держится до конца ${ui.horizon} дней.`
+    : 'Сегодняшняя покупка: процент с учётом блокировки против шанса получить BTC. Это карта рынка, а не совет: совет — вверху страницы.';
+}
+
+const whyLine = (r) => `<div class="why">${r.isVip ? '<span class="vip">VIP</span> ' : ''}${r.bestTag ?? ''}</div>`;
+
+function cardFor(r) {
+  return `
+    <article class="card" data-product="${r.productId}">
+      ${whyLine(r)}
+      <div class="apr">${fmtPct(r.aprEff, 1)}<small>${termName(r.duration)}, страйк ${fmtUsd(r.strike)} (${fmtSigned(r.moneyness, 1)})</small></div>
+      <dl class="kv">
+        <dt>Шанс получить BTC</dt><dd>${fmtPct(r.pConv, 1)}</dd>
+        <dt>Платят / нужно</dt><dd>${paidCell(r)}</dd>
+        <dt>Преимущество, год</dt><dd>${edgeCell(r)}</dd>
+        <dt>Процент</dt><dd>${fmtMoney(r.money?.interest)}</dd>
+        <dt>Плохой исход</dt><dd>${fmtMoney(r.money?.bad == null ? null : -r.money.bad)}</dd>
+        <dt>Риск за ${ui.horizon} дней</dt><dd>${fmtPct(r.pHorizon, 0)}</dd>
+        <dt>Лимит, USDT</dt><dd>${limitCell(r)}</dd>
+      </dl>
+    </article>`;
+}
+
+function strategyCardFor(r) {
+  const g = growthWords(r.growth);
+  return `
+    <article class="card" data-product="${r.productId}">
+      ${whyLine(r)}
+      <div class="apr">${fmtSigned(r.stratGeo, 1)}<small>в год${r.growth?.se ? `, ошибка ±${fmtUsd(r.growth.se * 100, 0)}${NB}п.п.` : ''} · ${termName(r.duration)}, страйк ${fmtUsd(r.strike)}</small></div>
+      <dl class="kv">
+        <dt>Закончить в BTC</dt><dd>${fmtPct(r.stratRisk, 1)}</dd>
+        <dt>Худшие 5${NB}% за горизонт</dt><dd>${fmtPct(r.growth?.worst, 0)}</dd>
+        <dt>Лучше USDT при росте BTC</dt><dd>${g.usdt}</dd>
+        <dt>Лучше и USDT, и смеси</dt><dd>${g.both}</dd>
+        <dt>Платят / нужно</dt><dd>${paidCell(r)}</dd>
+        <dt>Лимит, USDT</dt><dd>${limitCell(r)}</dd>
+      </dl>
+    </article>`;
+}
+
+const ANCHORS = {
+  edge: ['Наибольшее преимущество', (v) => fmtSigned(v, 1), 'в год к T-bill'],
+  paid: ['Больше всего платят за риск', (v) => fmtPct(v, 0), 'рыночной платы'],
+  money: ['Ближе всех к цене опциона', (v) => fmtSigned(v, 1), 'в год'],
+  expected: ['Лучшее матожидание по истории', (v) => fmtSigned(v, 1), 'в год'],
+  yield: ['Самый высокий процент', (v) => fmtPct(v, 0), 'годовых'],
+};
+const EXIT_ANCHORS = {
+  hold: ['Меньше всего теряет к удержанию', (v) => fmtSigned(v, 1), 'от сегодняшней цены'],
+  median: ['Лучший типичный исход к удержанию', (v) => fmtSigned(v, 1), 'от сегодняшней цены'],
+  paid: ['Больше всего платят за риск', (v) => fmtPct(v, 0), 'рыночной платы'],
+};
+
+function anchorsHtml(meta, anchors, line) {
+  return Object.entries(meta)
+    .map(([id, [title, fmt, unit]]) => {
+      const a = anchors?.[id];
+      if (!a) return '';
+      const r = a.row;
+      return `
+      <article class="anchor" data-product="${r.productId}">
+        <div class="anchor-title">${title}${a.dominator ? ' · вне фронта' : ''}</div>
+        <div class="anchor-value">${fmt(a.value)} <span class="soft sm">${a.belowAlt ? 'ниже T-bill' : unit}</span></div>
+        <div class="anchor-line">${r.isVip ? 'VIP ' : ''}${termName(r.duration)}, страйк ${fmtUsd(r.strike)}</div>
+        <div class="anchor-line soft">${line(r)}</div>
+      </article>`;
+    })
+    .join('') || '<p class="empty">Выбирать не из чего</p>';
+}
+
+function renderFronts(frame) {
+  if (ui.mode === 'strategy') return renderStrategy(frame);
+  setHtml($('best'), frame.best.map(cardFor).join('') || `<p class="empty">С шансом до ${fmtPct(ui.maxP, 0)} оферт на фронте нет</p>`);
+  setHtml($('anchors'), anchorsHtml(ANCHORS, frame.anchors, (r) => `шанс ${fmtPct(r.pConv, 0)}, платят ${paidCell(r)}`));
+  renderTable('frontier', $('frontier-table'), FRONTIER_COLUMNS, frame.frontier);
+  const below = frame.buy.filter((r) => r.belowAlt && !isStale(r)).length;
+  const tight = frame.buy.filter((r) => r.fits === false).length;
+  $('frontier-note').textContent = [
+    below ? `Платят меньше T-bill и сюда не попали: ${below}.` : '',
+    tight ? `Не помещается ваша сумма: ${tight}.` : '',
+    'Цена шага — сколько процентных пунктов APR добавляет пункт шанса; между сроками её не считают.',
+  ].filter(Boolean).join(' ');
+  return undefined;
+}
+
+function renderStrategy(frame) {
+  const s = frame.strategy;
+  const H = frame.horizonDays;
+  const lead = !state.history
+    ? state.errors.some((e) => e.startsWith('история цен')) ? 'История цен не загрузилась, повтор через минуту' : 'История цен ещё загружается'
+    : !s
+      ? 'Считаются траектории…'
+      : {
+          history: 'Истории цен не хватает на этот горизонт',
+          options: frame.missing === 'котировки устарели' ? 'Котировки устарели — сравнивать нечего' : frame.missing ? `Совета нет: ${frame.missing}` : 'Нет свежих цен опционов — сравнивать не с чем',
+          horizon: `Все сроки длиннее горизонта: за ${H} дней ни одна оферта не рассчитается`,
+          usdt: `Держать USDT под ${fmtPct(s.usdtGeo, 2)}: за ${H} дней лучше нет ни одной оферты`,
+        }[s.reason] ?? `Лучше USDT под ${fmtPct(s.usdtGeo, 2)} за ${H} дней: ${s.rows.length} ${plural(s.rows.length, 'оферта', 'оферты', 'оферт')} на фронте`;
+  $('strategy-lead').textContent = lead;
+  const usdt = s?.reason === 'usdt';
+  const rows = usdt ? s.near : (s?.rows ?? []);
+  setHtml($('strategy-best'), (usdt ? s.near : (frame.strategyCards ?? [])).map(strategyCardFor).join(''));
+  $('strategy-title').textContent = usdt ? 'Ближе всех к USDT' : 'Весь фронт стратегии';
+  $('strategy-title').hidden = !rows.length;
+  $('strategy-table').parentElement.hidden = !rows.length;
+  renderTable('strategy', $('strategy-table'), STRATEGY_COLUMNS, rows);
+  const note = [];
+  if (s) {
+    if (s.btcAnnualGeo != null) {
+      note.push(
+        `Для сравнения на тех же траекториях: USDT ${fmtPct(s.usdtGeo, 2)}, BTC ${fmtSigned(s.btcAnnualGeo, 1)} в год (в среднем ${fmtSigned(s.btcAnnual, 0)}, по медиане ${fmtSigned(s.btcAnnualMedian, 0)}).`,
+        `Рост BTC ${fmtPct(state.scenarioInfo?.cagr, 1)} в год — ${state.scenarioInfo?.typed ? 'задан вами' : 'вровень с T-bill, без прогноза'}.`,
       );
-    })()}`;
-
-  renderExitFrontier(frame);
-
-  $('best-sell-head').innerHTML =
-    best.mode === 'exit'
-      ? '<h3>Оптимальный выход в USDT</h3><div class="hint">единого оптимума здесь не существует: метрики выхода тянут в разные стороны, и максимум скорости выхода ухудшает полное матожидание, а максимум среднего ухудшает медиану. Поэтому каждая карточка подписана тем вопросом, на который отвечает именно она — «вернее всего выйти», «быстрее всего в безубыток», «лучший типичный исход», «дороже всего». Все они лежат на фронте Парето по паре «прибыль к себестоимости — шанс выйти»; ответы, которые на этот фронт не ложатся, вынесены в якоря под таблицей ниже</div>'
-      : `<h3>Заработок на ожидании</h3><div class="hint">безубыточного выхода за ${ui.horizon} дней сейчас нет, поэтому срабатывание страйка означало бы принудительную продажу дешевле себестоимости: здесь отобраны оферты с наибольшей ставкой при наименьшем риске такой продажи за ${ui.horizon} дней. Риск считается по тому же горизонту, что и в режиме выхода — вероятности за один цикл у пятидневного и у 237-дневного продукта несравнимы</div>`;
-  $('best-sell').innerHTML = best.rows.length
-    ? best.rows.map((r) => sellCardFor(r, best.mode)).join('')
-    : '<div class="empty">нет доступных оферт Sell High при текущих фильтрах</div>';
-
-  renderLimitedTable('sell', $('sell-table'), SELL_COLUMNS, analyzed, (r) =>
-    isStale(r) ? 'dim' : r.profitable ? (r.sellPareto ? 'pareto' : '') : 'dim',
-  );
+    }
+    if (s.skipped.length) note.push(`Не участвуют, расчёт позже горизонта: ${listWords(s.skipped.map((x) => termName(x.duration)))}.`);
+    if (s.scenario) note.push(`Траекторий ${fmtUsd(s.scenario.paths)}, независимых отрезков истории — около ${Math.round(s.scenario.independent)}.`);
+  }
+  $('strategy-note').textContent = note.join(' ');
 }
 
-/**
- * Свежесть котировок.
- *
- * Ставка Bybit живёт 2–55 секунд. Пока поток жив, не протухает ничего, и
- * баннера не видно. Когда поток встал, показывать устаревшую цену как
- * рекомендацию нельзя: биржа подтвердит сделку по своей, а не по показанной.
- * Поэтому такие строки выпадают из фронта, карточек и якорей — но остаются в
- * полных таблицах приглушёнными, чтобы картина рынка не исчезала целиком.
- */
-function renderStale(buy, sell) {
-  const box = $('stale-banner');
-  const stale = (buy.staleCount || 0) + (sell.staleCount || 0);
-  const total = buy.length + sell.length;
-  // Устаревший снимок опционов — такая же порча, как истёкшие котировки: σ,
-  // форвард и вероятность стоят на рынке момента загрузки.
-  const optionsOld = Boolean(buy.optionsStale || sell.optionsStale) && total > 0;
-  state.stale = { count: stale, total, options: optionsOld };
-
-  const age = state.lastQuoteAt ? Math.round((Date.now() - state.lastQuoteAt) / 1000) : null;
-  const all = total > 0 && stale >= total;
-  box.className = `status-panel ${stale || optionsOld ? 'stale' : 'ok'}`;
-
-  // Строка про опционы стоит первой: при ней рекомендаций нет ни у одной строки.
-  const optAge = state.lastOptionsAt ? Math.round((Date.now() - state.lastOptionsAt) / 60_000) : null;
-  const optionsLine = optionsOld
-    ? `<b>Опционы устарели: ${optAge == null ? 'снимка нет' : `снимок ${optAge} мин назад`} — рекомендации ` +
-      `приостановлены.</b> Порог ${OPTIONS_MAX_AGE_MS / 60_000} мин. `
-    : '';
-  if (optionsOld && !stale) {
-    box.innerHTML = optionsLine + (age == null ? '' : `Котировки живые, снимок ${age} с назад.`);
-    return;
-  }
-  if (optionsOld) {
-    box.innerHTML = optionsLine + `Устарели и ${stale} котировок из ${total}.`;
-    return;
-  }
-
-  if (!stale) {
-    box.innerHTML =
-      `<b>Котировки живые: все ${total} оферт участвуют в отборе.</b> ` +
-      (age == null ? '' : `Последний снимок ${age} с назад, поток — «${state.wsStatus}». `) +
-      `Ставка Bybit живёт от двух до пятидесяти пяти секунд, поэтому панель следит, чтобы в рекомендации ` +
-      `не попала цена, которой уже нет: истёкшие уровни выпадают из фронта, карточек и якорей, а в полных ` +
-      `таблицах остаются приглушёнными. Колонка «Котировка» показывает, сколько секунд осталось до ` +
-      `пересчёта ставки биржей.`;
-    return;
-  }
-
-  box.innerHTML = all
-    ? `<b>Рекомендации приостановлены: все котировки устарели.</b> Последний снимок ` +
-      `${age == null ? 'не получен' : `${age} с назад`}, поток — «${state.wsStatus}». Ставка Bybit живёт ` +
-      `меньше минуты, поэтому показывать её как совет уже нельзя: биржа подтвердит сделку по своей. ` +
-      `Таблицы выше остались, но цены в них уже не действуют. Панель тянет котировки заново каждые 40 секунд.`
-    : `<b>Устарели ${stale} котировок из ${total}.</b> Они убраны из фронта, карточек и якорей, но ` +
-      `остались в полных таблицах приглушёнными. Колонка «Котировка» показывает, сколько секунд осталось ` +
-      `до пересчёта ставки биржей. Это нормальное состояние: ставки пересчитываются постоянно, и часть ` +
-      `строк всегда ждёт следующего снимка.`;
+function renderCharts(frame) {
+  const strategy = ui.mode === 'strategy' && frame.strategy?.scenario;
+  const durations = [...new Set(state.products.map((p) => p.duration))].sort((a, b) => parseDuration(a) - parseDuration(b));
+  $('scatter-title').textContent = strategy ? `Итог стратегии и шанс закончить ${ui.horizon} дней в BTC` : 'Процент и шанс получить BTC';
+  $('scatter-hint').textContent = 'Линия — фронт: лучше сразу по обеим осям оферты нет.';
+  scatterChart($('scatter'), frame.buy, strategy
+    ? { durations, onHover: showTip, xKey: 'stratRisk', yKey: 'stratGeo', frontKey: 'stratPareto', xLabel: 'шанс закончить в BTC', yLabel: 'итог, годовых', showThreshold: false }
+    : { durations, maxP: ui.maxP, onHover: showTip, xLabel: 'шанс получить BTC', yLabel: 'APR с учётом блокировки' });
+  const p = state.ladder;
+  ladderChart($('ladder'), frame.all.filter((r) => r.productId === p?.productId), { title: p ? `${termName(p.duration)}${p.isVipProduct ? ' · VIP' : ''}` : '', onHover: showTip });
 }
 
-function renderDiag() {
-  const parts = [];
-  parts.push(`продуктов: ${state.products.length}`);
-  parts.push(`котировок: ${state.quotes.size}`);
-  if (spotWatch.quiet(Date.now())) parts.push('спот: по REST — поток молчит');
-  if (state.surface) parts.push(`экспираций опционов: ${state.surface.expiries.length}`);
+/** Продукт на графике: выбранный, после переката — такой же новый, иначе лучший. */
+function pickLadder(frame) {
+  const rows = frame.all ?? [];
+  const alive = (p) => p && rows.some((r) => r.productId === p.productId);
+  let p = liveProduct(state.products, state.ladder, Date.now());
+  if (!alive(p)) {
+    const best = frame.decision.best ?? frame.scale.map((g) => g.row).filter(Boolean).sort((a, b) => b.pay.edge - a.pay.edge)[0] ?? rows[0];
+    p = state.products.find((x) => x.productId === best?.productId) ?? null;
+  }
+  state.ladder = p;
+}
+
+function renderOffers(frame) {
+  const dim = (r) => (isStale(r) || r.belowAlt || r.fits === false ? 'dim' : r.pareto ? 'pareto' : '');
+  renderTable('buy', $('buy-table'), BUY_COLUMNS, sortRows(frame.buy), dim);
+  const bent = frame.buy.filter((r) => r.laddered).length;
+  $('buy-note').textContent =
+    `Приглушены устаревшие, ниже T-bill и те, куда не помещается сумма.` + (bent ? ` ⚠ — у ${bent} ${plural(bent, 'оферты', 'оферт', 'оферт')} есть соседний страйк безопаснее и не дешевле.` : '');
+}
+
+function renderSells(frame) {
+  const rows = frame.analyzed ?? [...frame.sell].sort((a, b) => (b.pay?.edge ?? -Infinity) - (a.pay?.edge ?? -Infinity));
+  $('exit-box').hidden = !frame.analyzed;
+  if (frame.analyzed) {
+    setHtml($('exit-anchors'), anchorsHtml(EXIT_ANCHORS, frame.exitAnchors, (r) => `прибыль ${fmtSigned(r.profitAtExit, 1)}, шанс ${fmtPct(r.pExitHorizon, 0)}`));
+    renderTable('exitfront', $('exit-front-table'), EXIT_FRONT_COLUMNS, frame.exitFront);
+    const late = frame.analyzed.filter((r) => r.profitable && r.horizonInfo?.cycles === 0).length;
+    const b = frame.analyzed.baseline;
+    $('exit-front-note').textContent = [
+      late ? `Безубыточных, но с расчётом позже ${ui.horizon} дней: ${late}.` : '',
+      b ? `«Держать BTC» за это время — ${fmtSigned(b.gross - 1, 1)} от сегодняшней цены в среднем.` : '',
+    ].filter(Boolean).join(' ');
+  }
+  renderTable('sell', $('sell-table'), SELL_COLUMNS, rows, (r) => (isStale(r) || r.fits === false || r.profitable === false ? 'dim' : r.sellPareto ? 'pareto' : ''));
+}
+
+// ───────────────────────────────────────────────────────── состояние данных
+
+/** Сколько котировок устарело и годятся ли опционы. */
+function freshness(frame) {
+  const buy = frame.buy ?? [];
+  const sell = frame.sell ?? [];
+  return {
+    stale: (buy.staleCount || 0) + (sell.staleCount || 0),
+    total: buy.length + sell.length,
+    options: Boolean(buy.optionsStale || sell.optionsStale) && buy.length + sell.length > 0,
+  };
+}
+
+function renderState(frame) {
+  const { stale, total, options } = frame.freshness;
+  const age = state.lastOptionsAt ? Math.round((Date.now() - state.lastOptionsAt) / 60_000) : null;
+  const lines = [];
+  if (options) lines.push(`Опционы устарели: ${age == null ? 'снимка нет' : `снимок ${age} мин назад`}, порог ${OPTIONS_MAX_AGE_MS / 60_000} мин. Советы приостановлены.`);
+  if (stale) lines.push(stale >= total ? 'Устарели все котировки, советы приостановлены.' : `Устарели ${stale} котировок из ${total}, в советы они не идут.`);
+  if (state.rate?.warn) lines.push(`${state.rate.label}: ${state.rate.warn}.`);
+  if (!lines.length) lines.push(total ? `Котировки живые: ${total} оферт.` : 'Оферт пока нет.');
+  $('stale-short').textContent = options || stale || state.rate?.warn || state.errors.length ? '— есть замечания' : '— всё свежее';
+  if (!isOpen('diag')) return;
+  $('stale-banner').textContent = lines.join(' ');
+
+  const parts = [`продуктов ${state.products.length}`, `котировок ${state.quotes.size}`];
+  if (spotWatch.quiet(Date.now())) parts.push('цена BTC — запросами: поток молчит');
+  if (state.surface) parts.push(`дат опционов ${state.surface.expiries.length}`);
+  if (state.lastOptionsAt) parts.push(`опционы от ${fmtTime(state.lastOptionsAt)}`);
   if (state.history) {
-    const h = state.history.raw;
     const span = (k) => {
-      const s = h[k];
-      if (!s?.series?.length) return '—';
-      return `${((s.series.length * s.stepMs) / MS_DAY).toFixed(0)}д`;
+      const s = state.history.raw[k];
+      return s?.series?.length ? `${Math.round((s.series.length * s.stepMs) / MS_DAY)} дн.` : '—';
     };
-    parts.push(`история: 1ч ${span(60)} · 4ч ${span(240)} · 1д ${span('D')}`);
-  } else {
-    parts.push('история: загружается');
-  }
-  const t = rateForHorizon(state.treasury, horizonDays());
-  parts.push(
-    `альтернативная ставка: ${fmtPct(state.riskFree, 2)}` +
-      (ui.rfOpp !== '' ? ' (задана вами)' : t ? ` (Treasury ${t.days} дн, ${state.treasury.date})` : ' (Bybit)'),
-  );
-  if (state.bybitUsdt != null) parts.push(`гибкий депозит Bybit: USDT ${fmtPct(state.bybitUsdt, 2)}`);
+    parts.push(`история: часы ${span(60)}, 4 часа ${span(240)}, дни ${span('D')}`);
+  } else parts.push('история загружается');
+  if (state.rate) parts.push(`ставка ${fmtPct(state.rate.rate, 2)}: ${state.rate.label}${state.rate.date ? ` от ${state.rate.date}` : ''}`);
+  if (state.bybitUsdt != null) parts.push(`депозит Bybit: USDT ${fmtPct(state.bybitUsdt, 2)}`);
   if (state.riskFreeBtc != null) parts.push(`BTC ${fmtPct(state.riskFreeBtc, 2)}`);
-  if (state.scenarioInfo) {
-    parts.push(
-      `рост BTC: ${fmtPct(state.scenarioInfo.cagr, 1)}` + (state.scenarioInfo.typed ? ' (задан вами)' : ' (по выборке)'),
-    );
-  }
-  if (state.varCurve) {
-    parts.push(
-      `кривая волатильности: ${state.varCurve.points.length} экспираций` +
-        (state.varCurve.repaired ? `, починено провалов ${state.varCurve.repaired}` : ''),
-    );
-  }
-  parts.push(`режим: ${ui.mode === 'strategy' ? `стратегия до ${ui.horizon} дней` : 'текущая подписка'}`);
-  if (state.archiveBlocked) {
-    parts.push('архив ставок: ждёт, пока закроют вкладку со старой версией панели');
-  } else if (state.stats) {
-    const where = state.stats.source === 'local' ? 'в браузере' : 'на ветке data';
-    const nBuckets = Object.keys(state.stats.buckets).length;
-    // Пустая сводка в первые дни — это не поломка, а порог в разных сутках.
-    // Без пояснения ноль корзин читается как «архив не работает».
-    const why = nBuckets === 0 ? ' — перцентиль появится, когда наберётся 3 разных дня наблюдений' : '';
-    parts.push(
-      `архив ставок ${where}: ${state.stats.spanDays.toFixed(1)} сут, ` +
-        `${state.stats.snapshots} снимков, корзин ${nBuckets}${why}`,
-    );
-  } else if (state.archiveOpening) {
-    parts.push('архив ставок: открывается');
-  } else {
-    parts.push(state.archive ? 'архив ставок: копится в браузере' : 'архив ставок: недоступен');
-  }
-  if (state.lastOptionsAt) parts.push(`опционы обновлены ${fmtTime(state.lastOptionsAt)}`);
+  if (state.varCurve?.repaired) parts.push(`починено провалов кривой волатильности ${state.varCurve.repaired}`);
+  if (state.archiveBlocked) parts.push('архив ставок ждёт, пока закроют вкладку со старой версией панели');
+  else if (state.stats?.kind === 'share') {
+    const n = Object.keys(state.stats.buckets).length;
+    parts.push(`архив платы за риск: ${state.stats.days} дн.${n ? '' : ', перцентиль появится после трёх разных дней'}`);
+  } else parts.push(state.archiveOpening ? 'архив открывается' : state.archive ? 'архив платы за риск копится' : 'архив недоступен');
   parts.push(ui.tz === 'utc' ? 'время UTC' : 'время местное');
-  const diag = $('diag');
-  diag.textContent = parts.join(' · ');
-  if (state.errors.length) {
-    diag.innerHTML += `<br /><span class="neg">${state.errors.join(' · ')}</span>`;
-  }
+  setHtml($('diag'), parts.join(' · ') + (state.errors.length ? `<br><span class="neg">${state.errors.join(' · ')}</span>` : ''));
 }
 
 let renderScheduled = false;
@@ -1427,11 +938,7 @@ function render() {
   // компонуются, и панель переставала бы обновляться, пока на неё не посмотрят.
   setTimeout(() => {
     renderScheduled = false;
-
-    // Каждый блок рисуется в своей защите. Общий try на всю отрисовку означал,
-    // что падение любого блока уносило с собой и диагностику: панель молча
-    // замирала на последнем удачном кадре, а сообщение об ошибке было негде
-    // показать. Теперь падает только пострадавший блок.
+    // Каждый блок рисуется в своей защите: падает только пострадавший.
     const step = (name, fn) => {
       try {
         return fn();
@@ -1441,253 +948,204 @@ function render() {
         return null;
       }
     };
-
-    step('альтернативная ставка', () => {
-      state.riskFree = opportunityRate();
-    });
+    state.rate = step('альтернативная ставка', currentRate);
     const frame = step('расчёт', computeCurrentFrame);
-    const buy = frame?.buy ?? [];
-    const sell = frame?.sell ?? [];
-    // Свежесть считается до шапки: кружок в ней показывает именно её.
-    step('свежесть котировок', () => renderStale(buy, sell));
-    step('шапка', renderHead);
-    // Блоки рисуются, только когда траекторный слой готов для текущих входов.
-    // Пока фоновая задача его считает (после смены горизонта, сценария или
-    // состава строк), на экране остаётся прошлый кадр: ни мигания, ни чисел от
-    // чужого горизонта. Задача сама перерисует панель, когда закончит.
-    if (frame?.ready) {
-      step('блок Buy Low', () => renderBuy(frame));
-      step('блок Sell High', () => renderSell(frame));
+    if (!frame) {
+      step('состояние', () => renderState({ freshness: { stale: 0, total: 0, options: false } }));
+      return;
     }
-
-    // Архив пополняется тем же срезом, который только что показан. Запись не
-    // чаще раза в 10 минут — интервал держит сам архив; сводка пересобирается
-    // по своему таймеру, а не здесь.
+    frame.freshness = freshness(frame);
+    state.frame = frame;
+    step('шапка', () => renderHead(frame));
+    step('решение', () => renderHero(frame));
+    step('задача', () => renderTask(frame));
+    step('настройки', renderSettings);
+    step('почему', () => setHtml($('why'), whyHtml(frame, ui)));
+    $('buy-count').textContent = frame.buy.length ? `— ${frame.buy.length}` : '';
+    $('sell-count').textContent = frame.sell.length ? `— ${frame.sell.length}` : '';
+    // Разделы с траекториями рисуются, когда слой готов для текущих входов: пока
+    // фоновая задача считает, на экране остаётся прошлый кадр.
+    if (frame.ready) {
+      step('график: продукт', () => pickLadder(frame));
+      if (isOpen('fronts')) step('фронты', () => renderFronts(frame));
+      if (isOpen('charts')) step('графики', () => renderCharts(frame));
+      if (isOpen('offers')) step('оферты Buy Low', () => renderOffers(frame));
+      if (isOpen('sells')) step('оферты Sell High', () => renderSells(frame));
+    } else if (isOpen('fronts') && ui.mode === 'strategy' && !$('strategy-lead').textContent) {
+      step('стратегия', () => renderStrategy(frame));
+    }
+    // Архив пополняется тем же срезом, который только что показан, не чаще раза в
+    // 10 минут. Пишется весь рынок, а не выбранные сроки.
     step('архив', () => {
-      if (state.archive && (buy.length || sell.length)) state.archive.sample([...buy, ...sell]);
+      if (state.archive && frame.all.length) state.archive.sample([...frame.all, ...frame.allSell]);
     });
-
-    // Диагностика рисуется последней и всегда: именно она показывает,
-    // что где-то упало.
-    try {
-      renderDiag();
-    } catch (e) {
-      console.error('диагностика', e);
-    }
+    step('состояние', () => renderState(frame));
   }, 0);
 }
 
 // ───────────────────────────────────────────────────────── подсказка
 
-const tip = () => $('tip');
-
 function showTip(row, event) {
-  const node = tip();
-  if (!row) {
-    node.hidden = true;
-    return;
-  }
-  node.hidden = false;
-  node.innerHTML = `
-    <b>${row.duration}${row.isVip ? ' · VIP' : ''}</b> · страйк <b>${fmtUsd(row.strike, 2)}</b><br />
-    эффективный APR <b>${fmtPct(row.aprEff, 2)}</b> (заявлен ${fmtPct(row.apy, 2)})<br />
-    P рыночная ${fmtPct(row.pRN, 2)} · историческая ${fmtPct(row.pHist, 2)}<br />
-    σ рынка ${fmtPct(row.sigma, 1)}${row.exactExpiry ? '' : ' (интерполяция)'} · σ оферты ${row.belowRiskFree ? 'нет: ниже альт. ставки' : fmtPct(row.offerVol, 1)}<br />
-    блокировка ${fmtSpan(row.timing.lockDays)}, из них мёртвых ${fmtSpan(row.timing.idleDays)}${
-      row.histInfo
-        ? `<br />история: ряд ${row.histInfo.series}, ${Math.round(row.histInfo.spanDays)} дней, ` +
-          `независимых окон ≈ ${Math.round(row.histInfo.independent)}`
-        : ''
-    }`;
-  const pad = 14;
-  const x = Math.min(event.clientX + pad, window.innerWidth - 300);
-  const y = Math.min(event.clientY + pad, window.innerHeight - 140);
-  node.style.left = `${x}px`;
-  node.style.top = `${y}px`;
+  const node = $('tip');
+  node.hidden = !row;
+  if (!row) return;
+  node.innerHTML =
+    `<b>${row.isVip ? 'VIP ' : ''}${termName(row.duration)}, страйк ${fmtUsd(row.strike)}</b><br>` +
+    `APR с блокировкой ${fmtPct(row.aprEff, 1)}, заявлен ${fmtPct(row.apy, 1)}<br>` +
+    `шанс по опционам ${fmtPct(row.pRN, 1)}, по истории ${fmtPct(row.pHistScaled ?? row.pHist, 1)}<br>` +
+    `платят ${fmtPct(row.pay?.paid, 0)}, нужно ${fmtPct(row.pay?.need, 0)}`;
+  node.style.left = `${Math.max(8, Math.min(event.clientX + 14, window.innerWidth - 300))}px`;
+  node.style.top = `${Math.min(event.clientY + 14, window.innerHeight - 120)}px`;
 }
 
 // ───────────────────────────────────────────────────────── события интерфейса
 
 function bindControls() {
-  $('vip').checked = ui.vip;
-  $('vip').onchange = (e) => {
-    ui.vip = e.target.checked;
-    state.ladderProduct = null;
+  const set = (key, value) => {
+    ui[key] = value;
     savePrefs();
     render();
   };
-
-  $('amount').value = ui.amount;
-  $('amount').oninput = (e) => {
-    ui.amount = e.target.value;
-    savePrefs();
-    render();
-  };
-
-  $('maxp').value = ui.maxP * 100;
-  $('maxp-view').textContent = fmtPct(ui.maxP, 1);
-  $('maxp').oninput = (e) => {
-    ui.maxP = Number(e.target.value) / 100;
-    $('maxp-view').textContent = fmtPct(ui.maxP, 1);
-    state.ladderProduct = null;
-    savePrefs();
-    render();
-  };
-
-  $('measure').value = ui.measure;
-  $('measure').onchange = (e) => {
-    ui.measure = e.target.value;
-    savePrefs();
-    render();
-  };
-
-  for (const btn of document.querySelectorAll('[data-mode]')) {
-    btn.onclick = () => {
-      ui.mode = btn.dataset.mode;
-      savePrefs();
-      applyMode();
-      render();
-    };
-  }
-  applyMode();
-
-  $('sort').value = ui.sort;
-  $('sort').onchange = (e) => {
-    ui.sort = e.target.value;
-    savePrefs();
-    render();
-  };
-
-  $('tz-toggle').textContent = ui.tz === 'utc' ? 'UTC' : 'местное';
-  $('tz-toggle').onclick = () => {
-    ui.tz = ui.tz === 'utc' ? 'local' : 'utc';
-    $('tz-toggle').textContent = ui.tz === 'utc' ? 'UTC' : 'местное';
-    savePrefs();
-    render();
-  };
-
-  // Тема уже стоит: её ставит ранний скрипт из <head> вместе с вечерним правилом
-  // (с 20:00 до 07:00 — тёмная). Присваивать её из ui.theme здесь нельзя — это
-  // отменило бы правило.
-  $('theme-toggle').onclick = () => {
-    const dark = document.documentElement.dataset.theme
-      ? document.documentElement.dataset.theme === 'dark'
-      : matchMedia('(prefers-color-scheme: dark)').matches;
-    const next = dark ? 'light' : 'dark';
-    document.documentElement.dataset.theme = next;
-    // Вечерний выбор НЕ попадает в ui: настройки сохраняются целиком и при любой
-    // другой правке — сменил бы часовой пояс, и вечерняя тема уехала бы в постоянную
-    // память заодно с ним.
-    if (window.__theme.remember(next)) { ui.theme = next; savePrefs(); }
-    render();
-  };
-
   for (const [id, key] of [
+    ['amount', 'amount'],
+    ['bad', 'bad'],
+    ['buy-price', 'buyPrice'],
     ['conv-price', 'convPrice'],
     ['conv-qty', 'convQty'],
     ['conv-apy', 'convApy'],
+    ['conv-duration', 'convDuration'],
     ['cagr', 'cagr'],
     ['rf-opp', 'rfOpp'],
   ]) {
+    $(id).value = ui[key] ?? '';
+    $(id).oninput = (e) => set(key, e.target.value);
+  }
+
+  $('maxp').value = ui.maxP * 100;
+  $('maxp-view').textContent = fmtPct(ui.maxP, ui.maxP * 100 % 1 ? 1 : 0);
+  $('maxp').oninput = (e) => {
+    const p = Number(e.target.value) / 100;
+    $('maxp-view').textContent = fmtPct(p, (p * 100) % 1 > 1e-9 ? 1 : 0);
+    set('maxP', p);
+  };
+
+  $('vip').onchange = (e) => {
+    const v = vipNow();
+    if (v.friday) {
+      // В пятницу галочка меняет только этот день; если VIP включён в
+      // настройках, выключение снимает и настройку.
+      ui.vipOffDay = e.target.checked ? '' : v.day;
+      if (ui.vip && !e.target.checked) ui.vip = false;
+    } else ui.vip = e.target.checked;
+    savePrefs();
+    render();
+  };
+
+  for (const [id, key] of [['measure', 'measure'], ['sort', 'sort'], ['horizon', 'horizon']]) {
     $(id).value = ui[key];
-    $(id).oninput = (e) => {
-      ui[key] = e.target.value;
-      savePrefs();
-      render();
+    $(id).onchange = (e) => {
+      set(key, e.target.value);
+      applyMode();
     };
   }
 
   $('conv-was-dual').checked = ui.convWasDual;
   $('conv-was-dual').onchange = (e) => {
-    ui.convWasDual = e.target.checked;
-    savePrefs();
-    render();
+    set('convWasDual', e.target.checked);
+    applyTask();
   };
 
-  $('horizon').value = ui.horizon;
-  $('horizon').onchange = (e) => {
-    ui.horizon = e.target.value;
-    savePrefs();
-    // В подписи режима стоит горизонт — она обновляется вместе с ним.
-    applyMode();
-    render();
+  const tzText = () => ($('tz-toggle').textContent = ui.tz === 'utc' ? 'UTC' : 'местное');
+  tzText();
+  $('tz-toggle').onclick = () => {
+    set('tz', ui.tz === 'utc' ? 'local' : 'utc');
+    tzText();
   };
 
-  $('conv-duration').value = ui.convDuration;
-  $('conv-duration').oninput = (e) => {
-    ui.convDuration = e.target.value;
-    savePrefs();
-    render();
-  };
-
-  document.body.addEventListener('click', (e) => {
-    const collapse = e.target.closest('[data-collapse]');
-    if (collapse) {
-      const key = collapse.dataset.collapse;
-      ui.collapsed[key] = !ui.collapsed[key];
+  // Тема уже стоит: её ставит ранний скрипт из <head> вместе с вечерним правилом
+  // (с 20:00 до 07:00 — тёмная). Присваивать её из ui.theme здесь нельзя — это
+  // отменило бы правило.
+  const themeText = () => ($('theme-toggle').textContent = document.documentElement.dataset.theme === 'dark' ? 'Светлая' : 'Тёмная');
+  themeText();
+  $('theme-toggle').onclick = () => {
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
+    themeText();
+    // Вечерний выбор НЕ попадает в ui: настройки сохраняются целиком и при любой
+    // другой правке, и вечерняя тема уехала бы в постоянную память заодно с ней.
+    if (window.__theme.remember(next)) {
+      ui.theme = next;
       savePrefs();
-      syncCollapse();
-      return;
     }
+  };
 
-    const more = e.target.closest('[data-more]');
-    if (more) {
-      const key = more.dataset.more;
-      ui.expanded[key] = !ui.expanded[key];
+  // Раскрытые разделы помнятся; закрытые не считаются и не рисуются.
+  for (const d of document.querySelectorAll('details[data-open]')) {
+    d.open = isOpen(d.dataset.open);
+    d.addEventListener('toggle', () => {
+      if (isOpen(d.dataset.open) === d.open) return;
+      ui.open[d.dataset.open] = d.open;
       savePrefs();
       render();
-      return;
-    }
+    });
+  }
+  // Ссылка на свёрнутый раздел раскрывает его.
+  const reveal = () => {
+    const d = location.hash.length > 1 ? document.getElementById(location.hash.slice(1)) : null;
+    if (d?.tagName === 'DETAILS') d.open = true;
+  };
+  addEventListener('hashchange', reveal);
+  reveal();
 
-    // Клик по строке или карточке переключает лестницу страйков на этот продукт.
-    const holder = e.target.closest('[data-product]');
-    if (!holder) return;
-    state.ladderProduct = holder.dataset.product;
-    render();
+  document.body.addEventListener('click', (e) => {
+    const hit = (sel) => e.target.closest(sel);
+    let el;
+    if ((el = hit('[data-task]'))) {
+      set('task', el.dataset.task);
+      applyTask();
+    } else if ((el = hit('[data-mode]'))) {
+      set('mode', el.dataset.mode);
+      applyMode();
+    } else if ((el = hit('[data-term]'))) {
+      const k = el.dataset.term;
+      state.termsDropped = [];
+      set('terms', !k ? [] : ui.terms.includes(k) ? ui.terms.filter((x) => x !== k) : [...ui.terms, k]);
+      renderTerms();
+    } else if ((el = hit('[data-more]'))) {
+      ui.expanded[el.dataset.more] = !ui.expanded[el.dataset.more];
+      set('expanded', ui.expanded);
+    } else if ((el = hit('[data-cols]'))) {
+      ui.cols[el.dataset.cols] = !ui.cols[el.dataset.cols];
+      set('cols', ui.cols);
+    } else if ((el = hit('[data-product]'))) {
+      // Щелчок по строке или карточке переключает график лестницы на этот продукт.
+      state.ladder = state.products.find((p) => p.productId === el.dataset.product) ?? state.ladder;
+      render();
+    }
   });
 
-  syncCollapse();
+  applyTask();
+  applyMode();
 }
 
 // ───────────────────────────────────────────────────────── запуск
 
 /**
- * Проверка, что модули приехали одной версией.
- *
- * Браузер кэширует каждый файл отдельно, и после выката ничто не мешает ему
- * подставить свежий app.js к старому quant.js. Числа при этом останутся
- * правдоподобными, а формулы — вчерашними, и заметить это по виду страницы
- * невозможно. Поэтому проверяем несколько признаков, которые менялись вместе
- * с формулами, и громко жалуемся, если набор рассогласован.
+ * Проверка, что модули приехали одной версией. Браузер кэширует каждый файл
+ * отдельно, и свежий app.js может встретиться со старым модулем: числа останутся
+ * правдоподобными, а формулы — вчерашними. Проверяется поведением, а не номером.
  */
 function checkModuleConsistency() {
   const problems = [];
-  // Возврат к безубытку учитывает простой между окнами подписки, поэтому при
-  // длинном цикле обязан занимать больше времени, чем при коротком. Проверяем
-  // поведением, а не числом аргументов: у функции с умолчаниями length их не
-  // считает, и такой признак давал бы ложную тревогу всегда.
-  const short = cyclesToRecover(2, 1, 1, 1, 1, 1);
-  const long = cyclesToRecover(2, 1, 1, 1, 1, 10);
-  if (!(long.days > short.days)) problems.push('quant.js');
-  // Профиль глубины появился вместе с новой мерой риска: если его нет, значит
-  // quant.js приехал старый, а колонки потерь молча покажут прочерки.
-  const probeLoss = rnLossProfile({ direction: 'BuyLow', forward: 100, strike: 90, sigma: 0.5, Teff: 0.1, spot: 100 });
-  if (!probeLoss || !(probeLoss.conditional > probeLoss.expected)) problems.push('quant.js');
-  // Якоря отдают объект с полями row и dominator, а не голую строку.
-  const probe = pickAnchors([
-    { volEdge: -0.01, expNetApr: -0.02, aprEff: 0.05, pConv: 0.1, productId: 'x', duration: '6d', strike: 1, moneyness: -0.1 },
-  ]);
-  if (!probe.market || !('row' in probe.market)) problems.push('model.js');
-  // Стратегический режим — новая точка входа: без неё переключатель молча
-  // показывал бы пустой блок.
-  if (typeof computeStrategy !== 'function') problems.push('model.js');
-
+  const far = needShare('BuyLow', 36, 0.1);
+  if (!(far?.need > 0) || needShare('BuyLow', 200, 0.1) !== null) problems.push('pay.js');
+  if (typeof smileTail !== 'function') problems.push('smile.js');
+  // Рабочая ставка без единого источника — неизвестна, а не ноль.
+  if (pickRate({ horizonDays: 90, now: Date.now() }) !== null) problems.push('rates.js');
   if (problems.length) {
     pushError(`несогласованные модули (${problems.join(', ')}) — обновите страницу с очисткой кэша`);
     console.error('Несогласованные модули:', problems);
-    return false;
   }
-  return true;
 }
 
 async function main() {
@@ -1697,34 +1155,23 @@ async function main() {
 
   state.spot = await fetchSpot().catch(() => null);
   render();
-
   await loadProducts();
-  render();
 
-  // Опционы и первичные котировки — параллельно, страница уже что-то показывает.
+  // Опционы, котировки и ставка — параллельно; каждый источник сам переживает сбой.
   await Promise.all([
     loadOptions(),
     bootstrapQuotes(),
+    loadTreasury().then(loadRemoteStats),
     fetchRiskFree('USDT').then((r) => (state.bybitUsdt = r)),
-    fetchTreasuryCurve().then((c) => (state.treasury = c)),
     // Ставка по монете нужна для Sell High: там заперт биткоин, и стоимость
     // этого простоя измеряется ставкой по биткоину, а не по доллару.
     fetchRiskFree('BTC').then((r) => (state.riskFreeBtc = r)),
-    fetchAprStats().then((s) => {
-      // Сводка с ветки data появляется только если архив кто-то наполняет
-      // извне; с раннеров GitHub биржа недоступна, поэтому обычно её нет.
-      if (s) {
-        state.stats = s;
-        state.statsRemote = true;
-      }
-    }),
   ]);
+  state.booted = true;
 
-  // Архив открывается в фоне и запуск не держит. Если базу занимает вкладка
-  // со старой версией панели, открытие ждёт, пока её закроют, — раньше вместе
-  // с ним ждали поток котировок, история и все таймеры, и вкладка замирала.
+  // Архив открывается в фоне и запуск не держит. Если базу занимает вкладка со
+  // старой версией панели, открытие ждёт, пока её закроют.
   const archive = new Archive();
-  state.archiveOpening = true;
   archive
     .init({
       onBlocked: () => {
@@ -1737,14 +1184,13 @@ async function main() {
       state.archiveOpening = false;
       if (!ok) return;
       state.archive = archive;
-      const local = await archive.stats();
-      if (local && !state.statsRemote) state.stats = local;
-      // Сводка — по таймеру раз в 15 минут, вне отрисовки; чистка старше 60
-      // дней — и пока вкладка открыта, раз в сутки.
-      setInterval(async () => {
+      // Сводка — раз в 15 минут, вне отрисовки; чистка — раз в сутки.
+      const refresh = async () => {
         const st = await archive.stats();
         if (st && !state.statsRemote) state.stats = st;
-      }, STATS_INTERVAL_MS);
+      };
+      await refresh();
+      setInterval(refresh, STATS_INTERVAL_MS);
       setInterval(() => archive.prune(), PRUNE_INTERVAL_MS);
       render();
     });
@@ -1779,7 +1225,6 @@ async function main() {
   offers.start();
 
   const applySpot = (price) => {
-    state.spotDir = state.spot ? Math.sign(price - state.spot) : 0;
     state.spot = price;
   };
   // Соединение может остаться открытым и замолчать: тогда спот тянется по REST
@@ -1816,8 +1261,7 @@ async function main() {
     if (quiet) bootstrapQuotes();
   }, 40_000);
   setInterval(loadHistory, 30 * 60_000);
-  // Сводка перцентилей меняется раз в четверть часа — чаще её тянуть незачем.
-  setInterval(() => fetchAprStats().then((s) => s && (state.stats = s)), 15 * 60_000);
+  setInterval(loadRemoteStats, 15 * 60_000);
 }
 
 main();

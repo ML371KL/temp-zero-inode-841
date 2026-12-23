@@ -177,9 +177,16 @@ export function decide(rows, { maxP = 1, missing = '' } = {}) {
 }
 
 /**
- * Шкала по срокам: у каждого срока — оферта с наибольшим преимуществом среди тех,
- * что проходят порог шанса. Лимит здесь не отсекает: он назван рядом отдельно.
+ * Шкала по срокам. Из оферт, что проходят порог шанса, у срока берётся одна: если
+ * что-то окупается — с наибольшим преимуществом, если нет — та, которой до «нужно»
+ * не хватает меньше всего. Лимит здесь не отсекает: он назван рядом отдельно.
  */
+/** Окупающаяся лучше неокупающейся; среди первых важны деньги, среди вторых — доля. */
+function closer(a, b) {
+  if (a.edge > 0 || b.edge > 0) return a.edge > b.edge;
+  return a.paid - a.need > b.paid - b.need;
+}
+
 export function payScale(rows, { maxP = 1 } = {}) {
   const by = new Map();
   for (const r of rows) {
@@ -187,7 +194,13 @@ export function payScale(rows, { maxP = 1 } = {}) {
     let g = by.get(r.duration);
     if (!g) by.set(r.duration, (g = { duration: r.duration, days: r.timing.yieldDays, tau: r.timing.tauDays, row: null, long: r.timing.tauDays > NEED_MAX_DAYS }));
     if (r.laddered || r.pay?.edge == null || !(r.pConv <= maxP)) continue;
-    if (!g.row || r.pay.edge > g.row.pay.edge) g.row = r;
+    if (!g.row || closer(r.pay, g.row.pay)) g.row = r;
   }
   return [...by.values()].sort((a, b) => a.days - b.days);
 }
+
+/**
+ * Факт истории для блока «почему»: суточный Buy Low с шансом 15% и лимитный ордер
+ * на той же цене до той же даты — сколько раз из ста купили (scripts/need/touch.py).
+ */
+export const LIMIT_FACT = { touch: 34, settle: 15, away: 0.026, n: 751, years: '2024–2026' };

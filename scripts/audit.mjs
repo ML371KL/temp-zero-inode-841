@@ -15,7 +15,7 @@ import {
   fetchRiskFree,
   fetchKlines,
 } from '../web/feeds.js';
-import { buildSurface, volAt, forwardAt, atmVarianceCurve, totalVariance, forwardVol } from '../web/surface.js';
+import { buildSurface, surfaceAt, volAt, forwardAt, atmVarianceCurve, totalVariance, forwardVol } from '../web/surface.js';
 import { empiricalCdf } from '../web/quant.js';
 import {
   History,
@@ -179,7 +179,8 @@ const opts = {
   history,
   riskFree,
   riskFreeBtc,
-  amount: 10000,
+  // Сумма не введена: лимиты не отсекают, деньги строк — на 10 000 USDT.
+  amount: 0,
   vip: true,
   measure: 'max',
   horizonDays: 90,
@@ -521,19 +522,24 @@ console.log('\n── 5. Фронт Парето: сверка с полным �
     `перекошенных всего ${buy.filter((r) => r.laddered).length}`,
   );
 
-  const steps = frontierWithMargins(buy, riskFree ?? 0);
+  const steps = frontierWithMargins(buy);
   ok('фронт отсортирован по возрастанию риска', steps.every((r, k) => k === 0 || r.pConv >= steps[k - 1].pConv));
   ok('доходность вдоль фронта не убывает', steps.every((r, k) => k === 0 || r.aprEff >= steps[k - 1].aprEff - 1e-12));
+  // Цена шага — только между строками одного срока: между сроками она обманывала.
   let margBad = 0;
-  for (let k = 1; k < steps.length; k++) {
-    const expected = (steps[k].aprEff - steps[k - 1].aprEff) / (steps[k].pConv - steps[k - 1].pConv);
+  let priced = 0;
+  for (let k = 0; k < steps.length; k++) {
+    let prev = null;
+    for (let j = 0; j < k; j++) if (steps[j].duration === steps[k].duration) prev = steps[j];
+    if (!prev) {
+      if (steps[k].marginal !== null) margBad++;
+      continue;
+    }
+    priced++;
+    const expected = (steps[k].aprEff - prev.aprEff) / (steps[k].pConv - prev.pConv);
     if (Math.abs(steps[k].marginal - expected) > 1e-9) margBad++;
   }
-  ok('цена шага пересчитана верно', margBad === 0);
-  ok(
-    'первый шаг отсчитывается от безрисковой ставки',
-    Math.abs(steps[0].gainApr - (steps[0].aprEff - (riskFree ?? 0))) < 1e-12,
-  );
+  ok('цена шага считается только внутри одного срока и верно', margBad === 0, `шагов внутри срока ${priced} из ${steps.length}`);
 }
 
 // ─────────────────────────────────────────── 6. Якоря
@@ -545,13 +551,15 @@ console.log('\n── 6. Якоря: сверка с полным перебор
   // Матожидание к тому же не берётся по короткой исторической выборке (мера здесь
   // «худшая из двух»): меньше MIN_INDEPENDENT_WINDOWS независимых окон.
   const thinHist = (r) => r.histInfo != null && r.histInfo.independent < MIN_INDEPENDENT_WINDOWS;
+  const val = (r, key) => (key === 'edge' || key === 'paid' ? r.pay?.[key] : r[key]);
   const maxBy = (key) =>
     buy
-      .filter((r) => Number.isFinite(r[key]) && !r.belowRiskFree && !(key === 'expNet' && thinHist(r)))
-      .reduce((a, b) => (b[key] > a[key] ? b : a));
+      .filter((r) => Number.isFinite(val(r, key)) && !r.belowRiskFree && !(key === 'expNet' && thinHist(r)))
+      .reduce((a, b) => (val(b, key) > val(a, key) ? b : a));
 
   for (const [id, key] of [
-    ['market', 'volEdge'],
+    ['edge', 'edge'],
+    ['paid', 'paid'],
     ['money', 'edgeApr'],
     ['expected', 'expNet'],
     ['yield', 'aprEff'],
@@ -560,8 +568,8 @@ console.log('\n── 6. Якоря: сверка с полным перебор
     const got = anchors[id]?.row;
     ok(
       `якорь ${id} = максимум по ${key}`,
-      got && Math.abs(got[key] - brute[key]) < 1e-12,
-      `${got?.duration}/${got?.strike} ${pc(got?.[key])} против ${brute.duration}/${brute.strike} ${pc(brute[key])}`,
+      got && Math.abs(val(got, key) - val(brute, key)) < 1e-12,
+      `${got?.duration}/${got?.strike} ${pc(got && val(got, key))} против ${brute.duration}/${brute.strike} ${pc(val(brute, key))}`,
     );
   }
 
@@ -634,15 +642,14 @@ console.log('\n── 7. Отбор в блок «Оптимальные Buy Low
         best.includes(topApr) && (topApr.bestTag ?? '').includes('максимум доходности'),
         `${topApr.duration}/${topApr.strike} ${pc(topApr.aprEff)}`,
       );
-      const priced = onFront.filter((r) => Number.isFinite(r.volEdge));
+      const priced = onFront.filter((r) => Number.isFinite(r.pay?.edge));
       if (priced.length) {
-        const topVol = priced.reduce((a, b) => (b.volEdge > a.volEdge ? b : a));
-        // При отрицательной лучшей премии ярлык — «наименьшая недоплата».
-        const tag = topVol.volEdge < 0 ? 'наименьшая недоплата' : 'лучшая цена риска';
+        const top = priced.reduce((a, b) => (b.pay.edge > a.pay.edge ? b : a));
+        const tag = top.pay.edge > 0 ? 'наибольшее преимущество' : 'ближе всех к окупаемости';
         ok(
-          `порог ${pc(maxP, 0)}: ${tag} показана и подписана`,
-          best.includes(topVol) && (topVol.bestTag ?? '').includes(tag),
-          `${topVol.duration}/${topVol.strike} ${pc(topVol.volEdge)}`,
+          `порог ${pc(maxP, 0)}: ярлык «${tag}» — у лучшей по «платят − нужно»`,
+          best.includes(top) && (top.bestTag ?? '').includes(tag),
+          `${top.duration}/${top.strike} ${pc(top.pay.edge)}`,
         );
       }
       // Главная регрессия, ради которой блок и переделан: шесть карточек
@@ -898,10 +905,12 @@ console.log('\n── 10. Sell High: себестоимость, безубыт�
 
   // Отбор в режиме выхода: фронт по максимуму обеих величин.
   const best = pickBestSell({ rows: analyzed });
-  // Выход — только если безубыточная живая оферта рассчитается внутри горизонта
-  // и шанс выйти у неё больше нуля.
-  const canExit = analyzed.some((r) => r.profitable && !r.quoteStale && r.timing.tauDays <= H && r.pExitHorizon > 0);
-  ok('режим определён верно', best.mode === (canExit ? 'exit' : 'wait'), best.mode);
+  // Выход — от шанса 20% у безубыточной живой оферты, которая хоть что-то платит
+  // за риск; шанс меньше — оба набора; шанса нет — ожидание.
+  const junk = (r) => r.belowRiskFree || (Number.isFinite(r.pay?.paid) && r.pay.paid < 0.25);
+  const exits = analyzed.filter((r) => r.profitable && !r.quoteStale && r.timing.tauDays <= H);
+  const exitP = Math.max(0, ...exits.filter((r) => !junk(r)).map((r) => r.pExitHorizon));
+  ok('режим определён верно', best.mode === (exitP >= 0.2 ? 'exit' : exits.some((r) => r.pExitHorizon > 0) ? 'both' : 'wait'), `${best.mode}, лучший шанс ${pc(exitP, 1)}`);
   ok('в любом режиме карточки рассчитаются внутри горизонта', best.rows.every((r) => r.timing.tauDays <= H), `карточек ${best.rows.length}`);
   if (best.mode === 'exit') {
     ok('в режиме выхода показаны только безубыточные', best.rows.every((r) => r.profitable));
@@ -928,22 +937,27 @@ console.log('\n── 10. Sell High: себестоимость, безубыт�
     // ни об одной метрике и перешагивал и чемпиона по скорости выхода, и лучший
     // типичный исход. Оба лежат в середине фронта, куда номера 0, len/5, 2·len/5
     // просто не попадают. Проверяем каждый именованный ответ явно.
-    const onFront = analyzed.filter((r) => r.profitable && !r.quoteStale && r.sellPareto);
+    const reach = analyzed.filter((r) => r.profitable && !r.quoteStale && !junk(r) && r.pExitHorizon >= 0.2);
+    const onFront = reach.filter((r) => r.sellPareto);
+    // «Быстрее всего» — наименьшее ожидание среди ВСЕХ с шансом от 20%; остальные
+    // ярлыки — по фронту.
     const named = [
-      ['быстрее всего', 'exitSpeed', 'максимум скорости выхода'],
-      ['лучший типичный исход', 'fullMedianRate', 'лучший типичный исход'],
-      ['дороже всего', 'profitAxis', 'самый дорогой выход'],
+      ['быстрее всего', 'expExitDays', -1, reach],
+      ['наибольшая ожидаемая прибыль', 'exitSpeed', 1, onFront],
+      ['меньше всего теряет к удержанию', 'vsHold', 1, onFront],
+      ['дороже всего', 'profitAxis', 1, onFront],
     ];
-    for (const [tag, key, label] of named) {
-      const pool2 = onFront.filter((r) => Number.isFinite(r[key]));
+    for (const [tag, key, sign, from] of named) {
+      const pool2 = from.filter((r) => Number.isFinite(r[key]));
       if (!pool2.length) continue;
-      const champ = pool2.reduce((a, b) => (b[key] > a[key] ? b : a));
+      const champ = pool2.reduce((a, b) => (sign * (b[key] - a[key]) > 0 ? b : a));
       ok(
-        `${label} показан и подписан`,
+        `ярлык «${tag}» — у действительного лидера`,
         best.rows.includes(champ) && (champ.bestTag ?? '').includes(tag),
-        `${champ.duration}/${champ.strike} ${key}=${pc(champ[key])}, ярлык «${champ.bestTag ?? '—'}»`,
+        `${champ.duration}/${champ.strike} ${key}=${key === 'expExitDays' ? champ[key].toFixed(1) : pc(champ[key])}, ярлык «${champ.bestTag ?? '—'}»`,
       );
     }
+    ok('в режиме выхода у каждой карточки шанс от 20%', best.rows.every((r) => r.pExitHorizon >= 0.2));
     // Сид у reduce не ставим: строка без конечного шанса выйти прошла бы через
     // все сравнения нетронутой и подменила бы победителя на первую попавшуюся.
     const surePool = onFront.filter((r) => Number.isFinite(r.pExitHorizon));
@@ -978,39 +992,27 @@ console.log('\n── 10. Sell High: себестоимость, безубыт�
       );
     }
 
-    // Шапка блока берёт оферту прямо из отбора карточек, поэтому разойтись они
-    // больше не могут. Проверяем это со стороны шапки: её собственный критерий
-    // (максимум скорости среди ВСЕХ безубыточных) обязан указывать на карточку.
-    const headPool = analyzed.filter((r) => r.profitable && !r.quoteStale && Number.isFinite(r.exitSpeed));
-    if (headPool.length) {
-      const headBest = headPool.reduce((a, b) => (b.exitSpeed > a.exitSpeed ? b : a));
-      ok(
-        'оферта из шапки блока есть среди карточек',
-        best.rows.some((r) => r.productId === headBest.productId && r.strike === headBest.strike),
-        `${headBest.duration}/${headBest.strike} скорость ${pc(headBest.exitSpeed, 1)}`,
-      );
-    }
-
     // Якоря: ответы, максимум которых к осям фронта не монотонен и потому лежать
     // на фронте не обязан. Проверяем и сам максимум, и честность пометки «побит».
     const anchors = pickExitAnchors(analyzed);
     const anchorPool = analyzed.filter((r) => r.profitable && !r.quoteStale);
     for (const [aid, key] of [
-      ['full', 'fullRate'],
-      ['median', 'fullMedianRate'],
-      ['market', 'volEdge'],
+      ['hold', 'vsHold'],
+      ['median', 'vsHoldMedian'],
+      ['paid', 'paid'],
     ]) {
       const a = anchors[aid];
-      const pool3 = anchorPool.filter((r) => Number.isFinite(r[key]));
+      const val = (r) => (key === 'paid' ? r.pay?.paid : r[key]);
+      const pool3 = anchorPool.filter((r) => Number.isFinite(val(r)));
       if (!pool3.length) {
         ok(`якорь «${aid}» отсутствует, когда нечего выбирать`, a == null);
         continue;
       }
-      const champ = pool3.reduce((x, y) => (y[key] > x[key] ? y : x));
+      const champ = pool3.reduce((x, y) => (val(y) > val(x) ? y : x));
       ok(
         `якорь «${aid}» — действительный максимум ${key}`,
-        a != null && Math.abs(a.value - champ[key]) < 1e-12,
-        `${champ.duration}/${champ.strike} ${pc(champ[key], 1)}`,
+        a != null && Math.abs(a.value - val(champ)) < 1e-12,
+        `${champ.duration}/${champ.strike} ${pc(val(champ), 1)}`,
       );
       if (!a) continue;
       const domBrute = anchorPool.some(
@@ -1047,7 +1049,7 @@ console.log('\n── 10. Sell High: себестоимость, безубыт�
   // Риск за горизонт есть только у оферт, которые рассчитаются внутри него:
   // оферта с первым сеттлментом позже горизонта не бывает «минимумом риска».
   ok('в режиме ожидания все карточки рассчитаются внутри горизонта', waiting.rows.every((r) => r.timing.tauDays <= H), `карточек ${waiting.rows.length}`);
-  const deepPool = deep.filter((r) => r.timing.tauDays <= H && Number.isFinite(r.aprEff) && Number.isFinite(r[wAxis]));
+  const deepPool = deep.filter((r) => !junk(r) && r.timing.tauDays <= H && Number.isFinite(r.aprEff) && Number.isFinite(r[wAxis]));
   const waitDominated = (a) =>
     deepPool.some(
       (b) => b !== a && b.aprEff >= a.aprEff && b[wAxis] <= a[wAxis] && (b.aprEff > a.aprEff || b[wAxis] < a[wAxis]),
@@ -1226,11 +1228,8 @@ console.log('\n── 10. Sell High: себестоимость, безубыт�
       withT.every((r) => r.expExitDays >= r.timing.tauDays - 1e-9 && r.expExitDays <= H + r.timing.cycleDays),
       `строк ${withT.length}`,
     );
-    ok(
-      'у части оферт выход наступает быстрее полного оборота',
-      withT.some((r) => r.expExitDays < r.timing.cycleDays - 1e-9),
-      `таких строк ${withT.filter((r) => r.expExitDays < r.timing.cycleDays - 1e-9).length}`,
-    );
+    // Наблюдение, а не проверка кода: зависит от того, как далеко цена покупки.
+    console.log(`  инфо выход быстрее полного оборота: строк ${withT.filter((r) => r.expExitDays < r.timing.cycleDays - 1e-9).length} из ${withT.length}`);
     // Чем дальше страйк, тем дольше ждать.
     let waitMono = 0;
     const wg = new Map();
@@ -1265,9 +1264,11 @@ console.log('\n── 10. Sell High: себестоимость, безубыт�
     // Карточки берут срез по всему фронту, а не его край.
     const cards = pickBestSell({ rows: analyzed });
     const steps0 = exitFrontier(analyzed);
-    if (cards.mode === 'exit' && steps0.length > 6) {
+    // Фронт — в пределах шанса от 20%: дальше карточки намеренно не заходят.
+    if (cards.mode === 'exit' && steps0.filter((r) => r.pExitHorizon >= 0.2).length > 6) {
+      const seen = steps0.filter((r) => r.pExitHorizon >= 0.2);
       const span = Math.max(...cards.rows.map((r) => r.profitAxis)) - Math.min(...cards.rows.map((r) => r.profitAxis));
-      const full = Math.max(...steps0.map((r) => r.profitAxis)) - Math.min(...steps0.map((r) => r.profitAxis));
+      const full = Math.max(...seen.map((r) => r.profitAxis)) - Math.min(...seen.map((r) => r.profitAxis));
       ok(
         'карточки покрывают размах фронта, а не его край',
         span > full * 0.8,
@@ -1287,9 +1288,10 @@ console.log('\n── 10. Sell High: себестоимость, безубыт�
     ok('фронт выхода упорядочен по убыванию шанса', steps.every((r, k) => k === 0 || r[r.exitAxis] <= steps[k - 1][r.exitAxis] + 1e-12));
     ok('прибыль вдоль фронта выхода не убывает', steps.every((r, k) => k === 0 || r.profitAxis >= steps[k - 1].profitAxis - 1e-12));
     let margBad = 0;
-    for (let k = 1; k < steps.length; k++) {
-      const want = (steps[k].profitAxis - steps[k - 1].profitAxis) / (steps[k - 1][steps[k].exitAxis] - steps[k][steps[k].exitAxis]);
-      if (Number.isFinite(want) && Math.abs(steps[k].marginal - want) > 1e-9) margBad++;
+    for (let k = 0; k < steps.length; k++) {
+      const prev = steps.slice(0, k).filter((x) => x.duration === steps[k].duration).pop();
+      const want = prev ? (steps[k].profitAxis - prev.profitAxis) / (prev[steps[k].exitAxis] - steps[k][steps[k].exitAxis]) : NaN;
+      if (Number.isFinite(want) ? Math.abs(steps[k].marginal - want) > 1e-9 : steps[k].marginal != null) margBad++;
     }
     ok('цена шага на фронте выхода пересчитана верно', margBad === 0, `строк ${steps.length}`);
   }
@@ -1329,19 +1331,41 @@ console.log('\n── 11. Глубина конвертации: величин�
   // Монте-Карло по той же мере: и потеря, и её квантиль.
   const probe = buy.filter((r) => r.sigma > 0 && r.pRN > 0.02 && r.pRN < 0.6).slice(0, 4);
   let maxLossErr = 0;
-  let maxStressErr = 0;
   for (const r of probe) {
     const mc = monteCarloLoss({ F: r.forward, K: r.strike, sigma: r.sigma, T: r.Teff });
     maxLossErr = Math.max(maxLossErr, Math.abs(mc.loss - r.lossRN.expected));
-    maxStressErr = Math.max(maxStressErr, Math.abs(mc.es - r.lossRN.stress));
   }
   ok('ожидаемая потеря против Монте-Карло', maxLossErr < 1e-3, `максимум расхождения ${(maxLossErr * 100).toFixed(4)} п.п.`);
-  ok('потеря в худших 5% против Монте-Карло', maxStressErr < 5e-3, `максимум расхождения ${(maxStressErr * 100).toFixed(3)} п.п.`);
-  // У осторожных оферт (P ≤ 5%) прежний квантиль был нулём всегда; средняя
-  // потеря в худших 5% — ожидаемая потеря / 5%, то есть число со смыслом.
-  const cautiousRows = buy.filter((r) => r.lossRN && r.pLognormal <= 0.05);
+  // Потеря в худших 5% — по всей улыбке. Независимый путь, без границы q: формула
+  // Рокафеллара — Урясева, минимум по c от (K − c) + Put(c)/5%, перебором c по
+  // сетке; для Sell High — (c − K) + Call(c)/5%. Цены — на σ своего c.
+  const live = surfaceAt(surface, now);
+  const esBySearch = (r) => {
+    const T = r.timing.tauDays / YEAR_DAYS;
+    const putSide = r.direction === 'BuyLow';
+    let best = Infinity;
+    for (let k = 0; k <= 4000; k++) {
+      const c = putSide ? r.strike * (0.15 + (0.85 * k) / 4000) : r.strike * (1 + (3 * k) / 4000);
+      const s = volAt(live, spot, c, T);
+      const price = putSide ? black76Put(r.forward, c, s, r.Teff) : black76Call(r.forward, c, s, r.Teff);
+      best = Math.min(best, Math.abs(r.strike - c) + price / 0.05);
+    }
+    return best / (putSide ? r.strike : spot);
+  };
+  let maxStressErr = 0;
+  let stressRow = '';
+  let compared = 0;
+  for (const r of [...buy, ...sell]) {
+    if (!(r.sigma > 0) || r.isVip) continue;
+    const want = esBySearch(r);
+    const err = Math.abs(want - r.lossRN.stress);
+    compared++;
+    if (err > maxStressErr) [maxStressErr, stressRow] = [err, `${r.direction} ${r.duration}/${r.strike}: ${pc(r.lossRN.stress)} против ${pc(want)}`];
+  }
+  ok('потеря в худших 5% по всей улыбке — против перебора границы', maxStressErr < 3e-3, `строк ${compared}, максимум ${(maxStressErr * 100).toFixed(3)} п.п., ${stressRow}`);
+  const cautiousRows = buy.filter((r) => r.lossRN && r.pRN <= 0.045);
   ok(
-    'у оферт с P ≤ 5% потеря в худших 5% = ожидаемая / 5%',
+    'у оферт с P ниже 5% потеря в худших 5% = ожидаемая / 5%',
     cautiousRows.every((r) => Math.abs(r.lossRN.stress - r.lossRN.expected / 0.05) < 1e-12),
     `строк ${cautiousRows.length}`,
   );
@@ -1592,11 +1616,27 @@ console.log('\n── 14. Стратегия до выбранной даты');
   let valBad = 0;
   for (const r of rows.filter((x) => x.strategy).slice(0, 12)) {
     const sch = scheduleOf(r);
-    const lad = rows
-      .filter((x) => x.productId === r.productId)
-      .map((x) => [x.strike / spot, x.apy])
-      .sort((a, b) => a[0] - b[0]);
-    const rateAt = (m) => {
+    const book = rows.filter((x) => x.productId === r.productId).sort((a, b) => a.strike - b.strike);
+    // Процент за цикл в узлах лестницы: волатильность оферты, сдвинутая вместе с
+    // рыночной «на деньгах» на срок цикла, — своей записью формулы.
+    const nodes = new Map();
+    const ladderFor = (c, a) => {
+      const id = c.toFixed(4);
+      if (nodes.has(id)) return nodes.get(id);
+      const T = c / YEAR_DAYS;
+      const fwd = forwardAt(surface, spot, T);
+      const atm = volAt(surface, spot, fwd, T);
+      const df = Math.exp((-riskFree * (c + 20 / 1440)) / YEAR_DAYS);
+      const list = book.map((x) => {
+        const plain = (x.apy * a) / YEAR_DAYS;
+        if (!(x.offerVol > 0)) return [x.strike / spot, plain];
+        const put = black76Put(fwd, x.strike, (x.offerVol * atm) / x.sigmaAtm, twapEffectiveT(T)) / x.strike;
+        return [x.strike / spot, 1 / (df - put) - 1];
+      });
+      nodes.set(id, list);
+      return list;
+    };
+    const gainAt = (m, lad) => {
       // Страйк «в деньгах» (K ≥ S) Bybit не предлагает — подписки нет.
       if (m >= 1) return null;
       if (m < lad[0][0]) return null;
@@ -1617,11 +1657,11 @@ console.log('\n── 14. Стратегия до выбранной даты');
       let prev = 1;
       let hit = false;
       for (let k = 0; k < sch.length; k++) {
-        const rate = k === 0 ? r.apy : rateAt(K / prev);
+        const gain = k === 0 ? (r.apy * sch[0].a) / YEAR_DAYS : gainAt(K / prev, ladderFor(sch[k].c, sch[k].a));
         const x = at(sch[k].d);
-        if (rate == null) g *= 1 + (riskFree * sch[k].c) / YEAR_DAYS;
+        if (gain == null) g *= 1 + (riskFree * sch[k].c) / YEAR_DAYS;
         else {
-          g *= 1 + (rate * sch[k].a) / YEAR_DAYS;
+          g *= 1 + gain;
           if (x <= K) {
             hit = true;
             break;
@@ -1636,7 +1676,7 @@ console.log('\n── 14. Стратегия до выбранной даты');
     if (Math.abs(acc / sp.paths - r.strategy.value) > 1e-9 * r.strategy.value) valBad++;
     if (Math.abs(hits / sp.paths - r.strategy.pEndBtc) > 1e-12) valBad++;
   }
-  ok('стоимость стратегии и риск совпадают с полным перебором (ставка по удалению, расписание серии)', valBad === 0, `нарушений ${valBad}`);
+  ok('стоимость стратегии и риск совпадают с полным перебором (ставка на срок цикла, расписание серии)', valBad === 0, `нарушений ${valBad}`);
 
   // Фронт стратегии — полным перебором.
   // Фронт строится по геометрическому: капитал складывается по периодам.
@@ -1813,12 +1853,9 @@ console.log('\n── 15. Первый сеттлмент: сетка проти
       `максимум ${(maxShift * 100).toFixed(2)} п.п.` + (worstRow ? ` (${worstRow.duration}/${worstRow.strike})` : ''),
     );
   }
-  ok(
-    'расхождение с прежней сеткой остаётся в разумных пределах',
-    maxDp < 0.06,
-    `${(maxDp * 100).toFixed(2)} п.п. у ${differing} строк` +
-      (differing === 0 ? ' — сейчас окно подписки только открылось, τ и цикл округляются в один бар' : ''),
-  );
+  // Наблюдение, а не проверка: у недельных и месячных серий, где до расчёта ближе
+  // или дальше цикла, расхождение бывает любым и зависит от дня месяца.
+  console.log(`  инфо сетка «с цикла» вместо «с τ» сдвинула бы риск за горизонт до ${(maxDp * 100).toFixed(2)} п.п. у ${differing} строк`);
 
   // Ожидание выхода на стороне Sell High тоже считает первый оборот по τ.
   const basisT = basisFromConversion(spot * 1.06, 0.4, 1);
@@ -1986,11 +2023,8 @@ console.log('\n── 18. Предпосылки о рынке: кривая в�
     }
     ok('разброс траекторий на контрольных днях равен рыночной w(t)', worst < 1e-9, `${shown.join(' · ')}; максимум |Var/w − 1| ${worst.toExponential(2)}`);
   }
-  ok(
-    'сценарная волатильность ниже реализованной за пять лет',
-    sp.scenarioVol < sp.histVol,
-    `рынок ${pc(sp.scenarioVol, 1)} против истории ${pc(sp.histVol, 1)}`,
-  );
+  // Наблюдение за рынком: после обвала опционы ждут больше, чем было за пять лет.
+  console.log(`  инфо волатильность: рынок ждёт ${pc(sp.scenarioVol, 1)}, за пять лет было ${pc(sp.histVol, 1)}`);
 
   // Все оферты — на одном наборе траекторий.
   const rowsS = buildRows({ ...opts, direction: 'BuyLow', horizonDays: H });

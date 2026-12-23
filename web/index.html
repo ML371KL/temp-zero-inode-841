@@ -3,8 +3,11 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Dual Assets BTC/USDT — радар</title>
-    <link rel="stylesheet" href="style.css?v=2026-10-28.4" />
+    <title>Dual Assets BTC/USDT</title>
+    <meta name="color-scheme" content="light dark" />
+    <link rel="preload" href="fonts/onest-cyrillic.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="fonts/onest-latin.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="style.css?v=2026-12-24.1" />
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>₿</text></svg>" />
     <script>
     /* Тема ДО первой отрисовки — и вечернее правило.
@@ -46,288 +49,210 @@
   </script>
 </head>
   <body>
-    <header class="top">
-      <div class="brand">
-        <span class="mark">₿</span>
-        <div>
-          <h1>Dual Assets BTC/USDT</h1>
-          <div class="sub">эффективная доходность и риск конвертации в реальном времени</div>
-        </div>
-      </div>
-      <div class="live">
-        <div class="spot">
-          <span class="label">BTC/USDT</span>
-          <span class="value" id="spot">—</span>
-        </div>
-        <div class="stream">
-          <span class="dot" id="ws-dot"></span>
-          <span id="ws-text">подключение…</span>
-        </div>
-        <button id="tz-toggle" class="ghost" title="Часовой пояс отображения">местное</button>
-        <button id="theme-toggle" class="ghost" title="Тема">◐</button>
+    <header class="top w">
+      <span class="brand"><b>Dual Assets</b> <span class="soft">BTC <span id="spot">—</span></span></span>
+      <nav>
+        <a href="#tasks">Задачи</a>
+        <a href="#why">Почему</a>
+        <a href="#fronts">Фронты</a>
+        <a href="#offers">Все оферты</a>
+        <a href="guide.html">Методика</a>
+      </nav>
+      <div class="right">
+        <span class="stream"><i class="dot" id="ws-dot"></i><span id="ws-text">подключение…</span></span>
+        <span id="closes"></span>
+        <button id="tz-toggle" class="plain" title="Часовой пояс дат">местное</button>
+        <button id="theme-toggle" class="plain" title="Светлая или тёмная тема">Тема</button>
       </div>
     </header>
 
-    <section class="controls">
-      <label class="ctl check">
-        <input type="checkbox" id="vip" />
-        <span>VIP-продукты</span>
-      </label>
-
-      <label class="ctl">
-        <span class="ctl-label">Сумма, USDT</span>
-        <input type="number" id="amount" value="10000" min="0" step="100" />
-      </label>
-
-      <label class="ctl wide">
-        <span class="ctl-label">Порог вероятности конвертации: <b id="maxp-view">5%</b></span>
-        <input type="range" id="maxp" min="0.5" max="50" step="0.5" value="5" />
-      </label>
-
-      <label class="ctl">
-        <span class="ctl-label">Мера вероятности</span>
-        <select id="measure">
-          <option value="max">худшая из двух</option>
-          <option value="rn">рыночная (опционы)</option>
-          <option value="hist-scaled">историческая, к текущей волатильности</option>
-          <option value="hist">историческая, как есть</option>
-        </select>
-      </label>
-
-      <label class="ctl">
-        <span class="ctl-label">Сортировка</span>
-        <select id="sort">
-          <option value="aprEff">эффективный APR</option>
-          <option value="edgeApr">премия к рынку опционов</option>
-          <option value="expNet">ожидаемый чистый APR</option>
-          <option value="pConv">вероятность конвертации</option>
-          <option value="pHorizon">риск за горизонт</option>
-          <option value="settle">дата сеттлмента</option>
-        </select>
-      </label>
-
-      <label class="ctl">
-        <span class="ctl-label">Горизонт</span>
-        <select id="horizon">
-          <option value="90">90 дней</option>
-          <option value="180">180 дней</option>
-          <option value="365">365 дней</option>
-        </select>
-      </label>
-
-      <label class="ctl">
-        <span class="ctl-label" title="Рост центральной линии цикла. Пусто — среднее дневного логарифмического прироста за всю историю, одинаковое на любом горизонте">Рост BTC, % год</span>
-        <input type="number" id="cagr" placeholder="авто" step="0.1" />
-      </label>
-
-      <label class="ctl">
-        <span class="ctl-label" title="Что доллар может заработать вместо этой сделки. Пусто — бумаги казначейства США на срок горизонта">Альт. ставка, %</span>
-        <input type="number" id="rf-opp" placeholder="авто" step="0.01" min="0" />
-      </label>
-
-      <div class="ctl wide">
-        <span class="ctl-label">Сроки</span>
-        <div class="chips" id="durations"></div>
-      </div>
-    </section>
-
-    <section class="modes">
-      <div class="mode-switch">
-        <button class="mode" data-mode="single">Текущая подписка</button>
-        <button class="mode" data-mode="strategy">Стратегия до даты</button>
-      </div>
-      <div class="mode-note" id="mode-note"></div>
-    </section>
-
-    <section class="panel highlight" id="best-panel">
-      <div class="panel-head">
-        <h2>Текущая подписка: доходность против риска на сеттлменте</h2>
-        <div class="hint">
-          фронт Парето внутри вашего порога риска. Обе оси относятся к одной сегодняшней
-          покупке: эффективный APR — годовая ставка на срок её блокировки, вероятность —
-          шанс конвертации на её собственном сеттлменте. Для сравнения оферт одного срока
-          это точный ответ; между сроками помните, что доходность здесь поделена на время,
-          а вероятность нет — соседний режим считает обе оси на общем горизонте
-        </div>
-      </div>
-      <div class="cards" id="best"></div>
-    </section>
-
-    <section class="panel highlight" id="strategy-panel" hidden>
-      <div class="panel-head">
-        <h2>Стратегия до выбранной даты</h2>
-        <div class="hint" id="strategy-hint"></div>
-      </div>
-      <div class="basis-line" id="strategy-note"></div>
-      <div class="cards" id="strategy-best"></div>
-      <div class="head-row sell-table-head">
-        <h3>Весь фронт стратегии</h3>
-        <button class="collapse" data-collapse="strategy"></button>
-      </div>
-      <div class="panel-body" data-body="strategy">
-        <div class="table-wrap">
-          <table id="strategy-table">
-            <thead></thead>
-            <tbody></tbody>
-          </table>
-        </div>
-        <button class="more" data-more="strategy"></button>
-      </div>
-    </section>
-
-    <section class="grid2">
-      <div class="panel">
-        <div class="panel-head">
-          <h2 id="scatter-title">Доходность против риска</h2>
-          <div class="hint" id="scatter-hint">эффективный APR и вероятность конвертации; линией — фронт Парето</div>
-        </div>
-        <div class="chart" id="scatter"></div>
-      </div>
-      <div class="panel">
-        <div class="panel-head">
-          <h2>Оферта против рынка опционов</h2>
-          <div class="hint">
-            сплошная — ставка Bybit, пунктир — ставка, эквивалентная цене опциона с той же
-            датой экспирации; разрыв вверх означает премию
+    <main class="w">
+      <section class="hero" id="hero">
+        <div class="st" id="d-status">Загружаются котировки</div>
+        <div class="dec">
+          <div>
+            <span class="eye" id="d-eye">Лучшая оферта сверх T-bill</span>
+            <div class="big" id="d-big">…</div>
+            <span class="eye" id="d-cap"></span>
+          </div>
+          <div>
+            <div class="todo" id="d-todo">Идёт расчёт</div>
+            <p class="act" id="d-act"></p>
           </div>
         </div>
-        <div class="chart" id="ladder"></div>
-      </div>
-    </section>
+        <div class="sc" id="scale-box" hidden>
+          <h3>Сколько Bybit платит за риск <span class="soft">— полоса, % рыночной цены опциона; сколько нужно, чтобы выйти в ноль по истории с 2021 года, — черта</span></h3>
+          <div id="scale"></div>
+        </div>
+        <div class="facts" id="facts"></div>
+      </section>
 
-    <section class="panel frontier" id="frontier-panel">
-      <div class="panel-head">
-        <div class="head-row">
-          <h2>Весь фронт Парето, без порога</h2>
-          <button class="collapse" data-collapse="frontier"></button>
+      <section class="band" id="tasks">
+        <h2>Что вы хотите сделать</h2>
+        <div class="seg" id="task-switch">
+          <button data-task="park">Припарковать USDT</button>
+          <button data-task="buy">Купить BTC дешевле</button>
+          <button data-task="sell">Продать BTC</button>
         </div>
-        <div class="hint">
-          все неулучшаемые оферты от минимального риска к максимальному. Колонка «цена шага»
-          показывает, сколько процентных пунктов APR добавляет один процентный пункт риска
-          при переходе к следующей строке: где она велика — шаг почти бесплатен, где мала —
-          вы доплачиваете риском за считанные доли процента доходности
-        </div>
-      </div>
-      <div class="anchors" id="anchors"></div>
-      <div class="panel-body" data-body="frontier">
-        <div class="table-wrap">
-          <table id="frontier-table">
-            <thead></thead>
-            <tbody></tbody>
-          </table>
-        </div>
-        <button class="more" data-more="frontier"></button>
-        <div class="hint" id="frontier-note"></div>
-      </div>
-    </section>
 
-
-    <section class="panel">
-      <div class="panel-head">
-        <div class="head-row">
-          <h2>Все оферты Buy Low</h2>
-          <button class="collapse" data-collapse="buy"></button>
+        <div class="fields">
+          <label data-for="buy">Купить по цене, USDT
+            <input type="number" id="buy-price" min="0" step="100" placeholder="авто" inputmode="decimal" />
+          </label>
+          <label data-for="park buy">Сумма, USDT
+            <input type="number" id="amount" min="0" step="100" placeholder="не введена" inputmode="decimal" />
+          </label>
+          <label data-for="park buy">Плохой исход не больше, USDT
+            <input type="number" id="bad" min="0" step="10" placeholder="без ограничения" inputmode="decimal" />
+          </label>
+          <label class="wide" data-for="park"><span>Шанс получить BTC не выше <b id="maxp-view"></b></span>
+            <input type="range" id="maxp" min="0.5" max="50" step="0.5" />
+          </label>
+          <label data-for="sell">Цена покупки BTC, USDT
+            <input type="number" id="conv-price" min="0" step="0.01" placeholder="не введена" inputmode="decimal" />
+          </label>
+          <label data-for="sell">Количество BTC
+            <input type="number" id="conv-qty" min="0" step="0.00000001" placeholder="не введено" inputmode="decimal" />
+          </label>
+          <label data-for="sell" class="check"><input type="checkbox" id="conv-was-dual" /> <span>BTC пришёл из Buy Low</span></label>
+          <label data-for="sell" data-dual>Ставка той оферты, % год
+            <input type="number" id="conv-apy" min="0" step="0.01" placeholder="не введена" inputmode="decimal" />
+          </label>
+          <label data-for="sell" data-dual><span title="1d — это 1, 9d — 9, 8h — 0,3333">Срок той оферты, дней</span>
+            <input type="number" id="conv-duration" list="conv-duration-list" min="0" step="any" inputmode="decimal" />
+            <datalist id="conv-duration-list"></datalist>
+          </label>
         </div>
-        <div class="hint" id="buy-count"></div>
-      </div>
-      <div class="panel-body" data-body="buy">
-        <div class="table-wrap">
-          <table id="buy-table">
-            <thead></thead>
-            <tbody></tbody>
-          </table>
-        </div>
-        <button class="more" data-more="buy"></button>
-      </div>
-    </section>
+        <p class="note" id="basis-line" hidden></p>
+        <div id="task-body"></div>
 
-    <section class="panel converted">
-      <div class="panel-head">
-        <h2>Конвертация произошла: подбор Sell High</h2>
-        <div class="hint">
-          введите параметры покупки BTC — система найдёт оферты, которые выводят обратно
-          в USDT не ниже себестоимости и не дают биткоину лежать мёртвым грузом
-        </div>
-      </div>
-      <div class="conv-inputs">
-        <label class="ctl">
-          <span class="ctl-label">Цена покупки BTC, USDT</span>
-          <input type="number" id="conv-price" placeholder="напр. 62000" step="0.01" min="0" />
-        </label>
-        <label class="ctl">
-          <span class="ctl-label">Количество BTC</span>
-          <input type="number" id="conv-qty" placeholder="напр. 0.16" step="0.00000001" min="0" />
-        </label>
-        <label class="ctl check tall">
-          <input type="checkbox" id="conv-was-dual" checked />
-          <span>покупка была конвертацией Buy Low (учесть начисленный процент)</span>
-        </label>
-        <label class="ctl" id="conv-apy-wrap">
-          <span class="ctl-label">APR той оферты, %</span>
-          <input type="number" id="conv-apy" placeholder="напр. 40" step="0.01" min="0" />
-        </label>
-        <label class="ctl">
-          <span class="ctl-label" title="Метка срока той оферты в сутках: 1d → 1, 9d → 9, 8h → 0.3333">Срок той оферты, сут</span>
-          <!-- Число, а не список: набор сроков Bybit меняется, а подсказки берутся
-               из текущих продуктов. -->
-          <input type="number" id="conv-duration" list="conv-duration-list" placeholder="напр. 1" step="any" min="0" />
-          <datalist id="conv-duration-list"></datalist>
-        </label>
-      </div>
-      <div class="basis-line" id="basis-line"></div>
-      <div class="best-sell-head" id="best-sell-head"></div>
-      <div class="cards" id="best-sell"></div>
+        <details class="fold small" data-open="settings">
+          <summary>Настройки расчёта <span class="soft" id="settings-note"></span></summary>
+          <div class="fields">
+            <label class="check"><input type="checkbox" id="vip" /> <span>VIP-оферты <span class="soft" id="vip-note"></span></span></label>
+            <label>Горизонт
+              <select id="horizon">
+                <option value="90">90 дней</option>
+                <option value="180">180 дней</option>
+                <option value="365">365 дней</option>
+              </select>
+            </label>
+            <label>Альтернативная ставка, % год
+              <input type="number" id="rf-opp" placeholder="авто" step="0.01" min="0" inputmode="decimal" />
+            </label>
+            <label>Рост BTC, % год
+              <input type="number" id="cagr" placeholder="авто" step="0.1" inputmode="decimal" />
+            </label>
+            <label>Мера вероятности
+              <select id="measure">
+                <option value="max">худшая из двух</option>
+                <option value="rn">рыночная (опционы)</option>
+                <option value="hist-scaled">историческая, к текущей волатильности</option>
+                <option value="hist">историческая, как есть</option>
+              </select>
+            </label>
+            <div class="full"><span>Сроки</span><div class="chips" id="durations"></div><span class="soft sm" id="terms-note"></span></div>
+          </div>
+        </details>
+      </section>
 
-      <div class="head-row sell-table-head">
-        <h3>Весь фронт выхода, без порога</h3>
-        <button class="collapse" data-collapse="exitfront"></button>
-      </div>
-      <div class="hint" id="exit-front-hint"></div>
-      <!-- Якоря стоят вне сворачиваемого тела: ответы, которых нет на карточках,
-           не должны прятаться вместе с таблицей. -->
-      <div class="anchors" id="exit-anchors"></div>
-      <div class="panel-body" data-body="exitfront">
-        <div class="table-wrap">
-          <table id="exit-front-table">
-            <thead></thead>
-            <tbody></tbody>
-          </table>
-        </div>
-        <button class="more" data-more="exitfront"></button>
-        <div class="hint" id="exit-front-note"></div>
-      </div>
-      <div class="head-row sell-table-head">
-        <h3>Все оферты Sell High</h3>
-        <button class="collapse" data-collapse="sell"></button>
-      </div>
-      <div class="panel-body" data-body="sell">
-        <div class="table-wrap">
-          <table id="sell-table">
-            <thead></thead>
-            <tbody></tbody>
-          </table>
-        </div>
-        <button class="more" data-more="sell"></button>
-      </div>
-    </section>
+      <section class="band two" id="why"></section>
 
-    <!-- Блок статуса котировок стоит здесь и виден всегда: при появлении и
-         исчезновении он не должен сдвигать страницу под курсором. -->
-    <div class="status-panel ok" id="stale-banner"></div>
+      <section class="band" id="more">
+        <h2>Подробно</h2>
 
-    <footer class="foot">
-      <div id="diag"></div>
-      <div class="src">
-        <a class="guide-link" href="guide.html">Как читать эту панель →</a>
-        что означает каждое число, куда смотреть и как выбирать
-      </div>
-      <div class="src">
-        Источники: <code>/v5/earn/advance/product</code>, <code>/v5/earn/advance/product-extra-info</code>,
-        WebSocket <code>earn.dualassets.offers</code>, <code>/v5/market/tickers?category=option</code>,
-        <code>/v5/market/kline</code>, кривая доходностей казначейства США.
-        Данные публичные, ключи не используются. Панель ничего не покупает — только считает.
-      </div>
-    </footer>
+        <details class="fold" data-open="fronts" id="fronts">
+          <summary>Фронты и стратегия <span class="soft">— все оферты, которые нельзя улучшить сразу по доходности и риску</span></summary>
+          <div class="seg">
+            <button data-mode="single">Одна сделка</button>
+            <button data-mode="strategy">Стратегия до даты</button>
+          </div>
+          <p class="note" id="mode-note"></p>
+
+          <div id="best-panel">
+            <div class="cards" id="best"></div>
+            <h3>Лучшие по отдельным меркам</h3>
+            <div class="anchors" id="anchors"></div>
+            <h3>Весь фронт</h3>
+            <div class="table-wrap"><table id="frontier-table"><thead></thead><tbody></tbody></table></div>
+            <button class="more" data-more="frontier"></button>
+            <p class="note" id="frontier-note"></p>
+          </div>
+
+          <div id="strategy-panel" hidden>
+            <p class="lead" id="strategy-lead"></p>
+            <div class="cards" id="strategy-best"></div>
+            <h3 id="strategy-title">Весь фронт стратегии</h3>
+            <div class="table-wrap"><table id="strategy-table"><thead></thead><tbody></tbody></table></div>
+            <button class="more" data-more="strategy"></button>
+            <p class="note" id="strategy-note"></p>
+          </div>
+        </details>
+
+        <details class="fold" data-open="charts" id="charts">
+          <summary>Графики <span class="soft">— доходность и риск, ставка Bybit и цена опциона</span></summary>
+          <div class="two">
+            <div>
+              <h3 id="scatter-title"></h3>
+              <p class="note" id="scatter-hint"></p>
+              <div class="chart" id="scatter"></div>
+            </div>
+            <div>
+              <h3>Ставка Bybit и цена опциона</h3>
+              <p class="note">Сплошная — ставка Bybit, пунктир — ставка, равная цене опциона. Другой срок — щелчком по строке любой таблицы.</p>
+              <div class="chart" id="ladder"></div>
+            </div>
+          </div>
+        </details>
+
+        <details class="fold" data-open="offers" id="offers">
+          <summary>Все оферты Buy Low <span class="soft" id="buy-count"></span></summary>
+          <div class="fields">
+            <label>Сортировка
+              <select id="sort">
+                <option value="edge">преимущество к T-bill</option>
+                <option value="aprEff">процент с учётом блокировки</option>
+                <option value="edgeApr">премия к рынку опционов</option>
+                <option value="expNet">ожидаемый чистый процент</option>
+                <option value="pConv">шанс получить BTC</option>
+                <option value="pHorizon">риск за горизонт</option>
+                <option value="settle">дата расчёта</option>
+              </select>
+            </label>
+            <button class="btn" data-cols="buy"></button>
+          </div>
+          <div class="table-wrap"><table id="buy-table"><thead></thead><tbody></tbody></table></div>
+          <button class="more" data-more="buy"></button>
+          <p class="note" id="buy-note"></p>
+        </details>
+
+        <details class="fold" data-open="sells" id="sells">
+          <summary>Все оферты Sell High <span class="soft" id="sell-count"></span></summary>
+          <div id="exit-box">
+            <h3>Лучшие по отдельным меркам</h3>
+            <div class="anchors" id="exit-anchors"></div>
+            <h3>Фронт выхода <span class="soft">— прибыль к цене покупки против шанса выйти</span></h3>
+            <div class="table-wrap"><table id="exit-front-table"><thead></thead><tbody></tbody></table></div>
+            <button class="more" data-more="exitfront"></button>
+            <p class="note" id="exit-front-note"></p>
+            <h3>Все оферты</h3>
+          </div>
+          <div class="fields"><button class="btn" data-cols="sell"></button></div>
+          <div class="table-wrap"><table id="sell-table"><thead></thead><tbody></tbody></table></div>
+          <button class="more" data-more="sell"></button>
+        </details>
+
+        <details class="fold" data-open="diag" id="state">
+          <summary>Состояние данных <span class="soft" id="stale-short"></span></summary>
+          <p id="stale-banner"></p>
+          <p class="note" id="diag"></p>
+          <p class="note">
+            Источники: Bybit — оферты, опционы, свечи и цена спота; казначейство США — ставка T-bill; Deribit — история цен опционов для «нужно».
+            Ключи не используются, панель ничего не покупает.
+          </p>
+        </details>
+      </section>
+    </main>
 
     <div class="tip" id="tip" hidden></div>
     <!-- Версия выкладки на всех модулях разом. Браузер кэширует каждый файл
@@ -338,17 +263,24 @@
     <script type="importmap">
       {
         "imports": {
-          "./app.js": "./app.js?v=2026-10-28.4",
-          "./archive.js": "./archive.js?v=2026-10-28.4",
-          "./charts.js": "./charts.js?v=2026-10-28.4",
-          "./feeds.js": "./feeds.js?v=2026-10-28.4",
-          "./frame.js": "./frame.js?v=2026-10-28.4",
-          "./model.js": "./model.js?v=2026-10-28.4",
-          "./quant.js": "./quant.js?v=2026-10-28.4",
-          "./surface.js": "./surface.js?v=2026-10-28.4"
+          "./app.js": "./app.js?v=2026-12-24.1",
+          "./archive.js": "./archive.js?v=2026-12-24.1",
+          "./charts.js": "./charts.js?v=2026-12-24.1",
+          "./feeds.js": "./feeds.js?v=2026-12-24.1",
+          "./format.js": "./format.js?v=2026-12-24.1",
+          "./frame.js": "./frame.js?v=2026-12-24.1",
+          "./model.js": "./model.js?v=2026-12-24.1",
+          "./need.js": "./need.js?v=2026-12-24.1",
+          "./pay.js": "./pay.js?v=2026-12-24.1",
+          "./quant.js": "./quant.js?v=2026-12-24.1",
+          "./rates.js": "./rates.js?v=2026-12-24.1",
+          "./smile.js": "./smile.js?v=2026-12-24.1",
+          "./surface.js": "./surface.js?v=2026-12-24.1",
+          "./terms.js": "./terms.js?v=2026-12-24.1",
+          "./view.js": "./view.js?v=2026-12-24.1"
         }
       }
     </script>
-    <script type="module" src="app.js?v=2026-10-28.4"></script>
+    <script type="module" src="app.js?v=2026-12-24.1"></script>
   </body>
 </html>

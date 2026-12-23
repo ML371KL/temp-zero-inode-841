@@ -252,6 +252,21 @@ export class History {
     return step.value;
   }
 
+  /** Реализованная волатильность за всю историю дневных закрытий, годовых. */
+  yearlyVol() {
+    const s = this.raw.D;
+    if (!s?.series?.length || !s.stepMs) return null;
+    let v = this.cache.get('vol');
+    if (v === undefined) {
+      const lr = [];
+      for (let i = 1; i < s.series.length; i++) if (s.series[i][1] > 0 && s.series[i - 1][1] > 0) lr.push(Math.log(s.series[i][1] / s.series[i - 1][1]));
+      const m = lr.reduce((a, b) => a + b, 0) / lr.length;
+      v = lr.length > 30 ? Math.sqrt(lr.reduce((a, b) => a + (b - m) ** 2, 0) / (lr.length - 1) / (s.stepMs / 86_400_000 / YEAR_DAYS)) : null;
+      this.cache.set('vol', v);
+    }
+    return v;
+  }
+
   /** Самый глубокий ряд, в который горизонт помещается целиком. */
   deepSeries(horizonDays) {
     let best = null;
@@ -2233,7 +2248,8 @@ export function pickBestSell({ rows, limit = 6 }) {
   const layered = hasHorizonLayer(rows);
   const settles = (r) => !layered || r.horizonInfo?.cycles > 0;
   const key = layered ? 'pExitHorizon' : 'pConv';
-  const live = rows.filter((r) => !isOut(r) && !isJunkSell(r));
+  const usable = rows.filter((r) => !isOut(r));
+  const live = usable.filter((r) => !isJunkSell(r));
 
   const picker = (size) => {
     const out = [];
@@ -2277,7 +2293,8 @@ export function pickBestSell({ rows, limit = 6 }) {
   };
 
   // ── выход
-  const exitPool = live.filter((r) => r.profitable && Number.isFinite(r.profitAxis) && (!layered || r.pExitHorizon > 0));
+  const canExit = (r) => r.profitable && Number.isFinite(r.profitAxis) && (!layered || r.pExitHorizon > 0);
+  const exitPool = live.filter(canExit);
   const best = Math.max(0, ...exitPool.map((r) => r[key]).filter(Number.isFinite));
   const real = best >= EXIT_MIN_CHANCE;
   // В режиме выхода карточки — только с разумным шансом: «дороже всего» под
@@ -2311,10 +2328,13 @@ export function pickBestSell({ rows, limit = 6 }) {
   };
 
   if (real) return { mode: 'exit', axis: key, rows: exitCards(limit), wait: [], chance: best };
-  if (best > 0) {
+  // Выйти можно, но единственные такие оферты за риск почти не платят: карточки
+  // из них нет, зато такая оферта названа (junk) — на её цене хватит лимитного ордера.
+  const junk = best > 0 ? null : most(usable.filter((r) => canExit(r) && isJunkSell(r)), key);
+  if (best > 0 || junk) {
     const half = Math.max(1, Math.round(limit / 2));
     const exit = exitCards(half);
-    return { mode: 'both', axis: key, rows: exit, wait: waitCards(live.filter((r) => !r.profitable), half), chance: best };
+    return { mode: 'both', axis: key, rows: exit, wait: waitCards(live.filter((r) => !r.profitable), half), chance: junk ? junk[key] : best, junk };
   }
   return { mode: 'wait', axis: key, rows: waitCards(live, limit), wait: [], chance: 0 };
 }
@@ -2483,8 +2503,10 @@ function mixGeo(term, v5, usdt) {
  *   here     — на предпосылке: доля BTC в смеси, её итог, худшие 5% стратегии;
  *   se       — ошибка годового итога: разброс, делённый на корень из числа
  *              независимых отрезков истории.
+ * Генератор: управление отдаётся после каждого роста, иначе на 365 днях один
+ * продукт держал бы страницу дольше 50 мс.
  */
-export function growthBands({ rows, base, ladder, spot, horizonDays, riskFree }) {
+export function* growthBands({ rows, base, ladder, spot, horizonDays, riskFree }) {
   const sched = settlementSchedule(rows[0].timing, horizonDays);
   if (!sched.n || !base) return rows.map(() => null);
   const usdt = 1 + (riskFree * horizonDays) / YEAR_DAYS;
@@ -2502,7 +2524,11 @@ export function growthBands({ rows, base, ladder, spot, horizonDays, riskFree })
       return { geo: x.valueGeo, v5, mix, vsUsdt: Math.log(x.valueGeo / usdt), vsMix: Math.log(x.valueGeo / mix.geo), values: x.values };
     });
   };
-  const table = GROWTH_GRID.map(at);
+  const table = [];
+  for (const g of GROWTH_GRID) {
+    table.push(at(g));
+    yield;
+  }
   const here = at(g0);
   // Граница между соседними узлами — линейно по разнице логарифмов.
   const cross = (j, r, key) => {

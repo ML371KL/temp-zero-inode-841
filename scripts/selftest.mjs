@@ -49,6 +49,7 @@ import {
 import { History, annualize, computeStrategy, analyzeSellHigh, pickBest, pickAnchors, buildRows, sampleCagr, pickDepth, pickProbability, markHorizonRisk, pickStrategyCards, pickBestSell, laddersFrom, ladderRate, runProduct } from '../web/model.js';
 import { buildSurface, parseOptionSymbol, volAt, forwardAt, hasExactExpiry, atmVarianceCurve, totalVariance, forwardVol, surfaceAt, smileSlope, volSlopeAt } from '../web/surface.js';
 import { readFileSync } from 'node:fs';
+import { run as regress } from './regress.mjs';
 import { computeFrame, createFrameState, runPathSlice, PATH_REFRESH_MS } from '../web/frame.js';
 import { samplePoints, migrateSamples, wantedKeys, buildStats } from '../web/archive.js';
 import { gunzipSync } from 'node:zlib';
@@ -1259,6 +1260,7 @@ section('Отбор карточек');
     aprEff,
     pConv,
     volEdge,
+    pay: { edge: volEdge },
     moneyness: -0.01,
   });
   // Фронт из семи точек: доходность растёт вместе с риском.
@@ -1266,12 +1268,12 @@ section('Отбор карточек');
   const best = pickBest({ rows, maxP: 0.5 });
   ok('карточек не больше лимита', best.length <= 6, `${best.length}`);
   ok('максимум доходности показан и подписан', best.some((r) => (r.bestTag ?? '').includes('максимум доходности') && r.aprEff === 0.14));
-  // Все σ-премии здесь отрицательны, и ярлык обязан это сказать.
-  ok('наименьшая недоплата показана и подписана', best.some((r) => (r.bestTag ?? '').includes('наименьшая недоплата') && r.productId === 'p2'));
-  ok('ярлык «лучшая цена риска» при отрицательной премии не ставится', !best.some((r) => (r.bestTag ?? '').includes('лучшая цена риска')));
-  const rich = rows.map((r) => ({ ...r, volEdge: r.volEdge + 0.2 }));
+  // Преимущество здесь отрицательно у всех, и ярлык обязан это сказать.
+  ok('ближе всех к окупаемости показана и подписана', best.some((r) => (r.bestTag ?? '').includes('ближе всех к окупаемости') && r.productId === 'p2'));
+  ok('ярлык «наибольшее преимущество» при убытке не ставится', !best.some((r) => (r.bestTag ?? '').includes('наибольшее преимущество')));
+  const rich = rows.map((r) => ({ ...r, pay: { edge: r.pay.edge + 0.2 } }));
   const bestRich = pickBest({ rows: rich, maxP: 0.5 });
-  ok('при положительной премии — «лучшая цена риска»', bestRich.some((r) => (r.bestTag ?? '').includes('лучшая цена риска') && r.productId === 'p2'));
+  ok('при выгоде — «наибольшее преимущество»', bestRich.some((r) => (r.bestTag ?? '').includes('наибольшее преимущество') && r.productId === 'p2'));
   // Главное: блок больше не состоит из одного края фронта.
   const span = Math.max(...best.map((r) => r.pConv)) - Math.min(...best.map((r) => r.pConv));
   const full = Math.max(...rows.map((r) => r.pConv)) - Math.min(...rows.map((r) => r.pConv));
@@ -1697,9 +1699,9 @@ section('Альтернативная ставка — точка фронта �
   const safest = cards.find((r) => (r.bestTag ?? '').includes('минимум риска'));
   ok('«минимум риска» не хуже USDT', safest && safest.stratGeo >= usdtGeo, safest ? `${safest.duration} ${safest.strike}: ${(safest.stratGeo * 100).toFixed(2)}%` : 'фронт пуст');
   // Склейка ярлыков: одна строка — два ответа.
-  const one = [{ productId: 'a', stratRisk: 0.1, stratGeo: 0.2, volEdge: -0.01 }];
+  const one = [{ productId: 'a', stratRisk: 0.1, stratGeo: 0.2, pay: { edge: -0.01 } }];
   const c1 = pickStrategyCards(one);
-  ok('ярлыки стратегии склеиваются', c1.length === 1 && c1[0].bestTag.includes('минимум риска') && c1[0].bestTag.includes('максимум стоимости') && c1[0].bestTag.includes('наименьшая недоплата'), c1[0]?.bestTag);
+  ok('ярлыки стратегии склеиваются', c1.length === 1 && c1[0].bestTag.includes('минимум риска') && c1[0].bestTag.includes('максимум стоимости') && c1[0].bestTag.includes('ближе всех к окупаемости'), c1[0]?.bestTag);
 }
 
 section('Отбор за горизонт: оферты, которые не рассчитаются внутри него');
@@ -1763,7 +1765,7 @@ section('Фильтр сроков: фронт подписки среди ос�
   const inp = {
     products: snap.products, quotes, now: snap.now, spot: snap.spot, surface: buildSurface(snap.options, snap.now), optionsAt: snap.now,
     history: new History(snap.klines), riskFree: 0.04, riskFreeBtc: snap.riskFreeBtc, stats: null, basis: null,
-    ui: { vip: false, amount: 1000, maxP: 0.3, measure: 'max', mode: 'single', horizon: '90', cagr: '', durations: ['26d'], convQty: '' },
+    ui: { vip: false, amount: 1000, maxP: 0.3, measure: 'max', mode: 'single', horizon: '90', cagr: '', terms: ['s:2026-08-28'], convQty: '' },
   };
   let f = computeFrame(fs, inp);
   while (fs.job) runPathSlice(fs, 1e9);
@@ -1791,7 +1793,7 @@ section('Кадр панели: траекторный слой не кажды�
   for (const q of quotes.values()) for (const l of [...(q.buyLowPrice || []), ...(q.sellHighPrice || [])]) l.expiredAt = String(snap.now + 3_600_000);
   const surface = buildSurface(snap.options, snap.now);
   const history = new History(snap.klines);
-  const ui = { vip: true, amount: 1000, maxP: 0.15, measure: 'max', mode: 'strategy', horizon: '90', cagr: '', durations: [], convQty: '0.1' };
+  const ui = { vip: true, amount: 1000, maxP: 0.15, measure: 'max', mode: 'strategy', horizon: '90', cagr: '', terms: [], convQty: '0.1' };
   const inputAt = (t, extra = {}) => ({
     products: snap.products,
     quotes,
@@ -1822,7 +1824,9 @@ section('Кадр панели: траекторный слой не кажды�
   drain();
   const t1 = snap.now + 1000;
   const f1 = computeFrame(fs, inputAt(t1));
-  ok('после фоновой задачи кадр готов', f1.ready === true && !fs.job);
+  ok('после фоновой задачи кадр готов', f1.ready === true && fs.job?.kind !== 'paths');
+  // Следом сама ставится задача «при каком росте BTC лучше» — для показанных строк.
+  drain();
 
   // Эталон: те же строки, но траекторный слой посчитан напрямую, без кэша.
   // Кэш построен по строкам момента snap.now, эталон — по ним же.
@@ -2187,6 +2191,8 @@ console.log('\nАрхив агрегатами');
   // соседних сроков 47…53 за семь суток ещё до первого снимка с ним.
   ok('и в ней есть корзина завтрашнего срока', st.buckets[bucketKey(46, false, 'SellHigh', 3 / 200)] != null);
 }
+
+await regress({ ok, section });
 
 console.log(`\nИтого: ${passed} успешно, ${failed} провалено`);
 process.exit(failed ? 1 : 0);

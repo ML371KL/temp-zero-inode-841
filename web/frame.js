@@ -160,12 +160,18 @@ export function runPathSlice(fs, budgetMs = PATH_SLICE_MS) {
     }
   }
   while (!paused && job.next < job.tasks.length) {
-    const t = job.tasks[job.next++];
+    const t = job.tasks[job.next];
     if (job.kind === 'growth') {
       const ladder = job.ladders.get(`${t[0].productId}|BuyLow`);
-      const res = growthBands({ rows: t, base: job.base, ladder, spot: job.spot, horizonDays: job.horizonDays, riskFree: job.riskFree });
-      t.forEach((r, j) => job.out.set(rowKey(r), { at: job.at, value: res[j] }));
+      job.step ??= growthBands({ rows: t, base: job.base, ladder, spot: job.spot, horizonDays: job.horizonDays, riskFree: job.riskFree });
+      const res = job.step.next();
+      if (res.done) {
+        t.forEach((r, j) => job.out.set(rowKey(r), { at: job.at, value: res.value[j] }));
+        job.step = null;
+        job.next++;
+      }
     } else {
+      job.next++;
       const sched = settlementSchedule(t.list[0].timing, job.horizonDays);
       const res = job.base
         ? runProduct({ rows: t.list, base: job.base, sched, ladder: t.ladder, spot: job.spot, horizonDays: job.horizonDays, riskFree: job.riskFree })
@@ -256,7 +262,8 @@ export function growthAssumption(cagrText, riskFree, horizonDays) {
  *      riskFree (альтернативная ставка; null — неизвестна, советов нет),
  *      riskFreeBtc, stats (сводка перцентилей),
  *      ui: { vip, amount, bad, maxP, measure, mode, horizon, cagr, terms, convQty },
- *      basis — себестоимость BTC (null, если не введена).
+ *      basis — себестоимость BTC (null, если не введена),
+ *      paths — false: траекторный слой сейчас никому не нужен и не считается.
  */
 export function computeFrame(fs, inp) {
   const { ui } = inp;
@@ -306,7 +313,7 @@ export function computeFrame(fs, inp) {
 
   let ready = true;
   const need = [];
-  if (inp.history && inp.spot > 0) {
+  if (inp.history && inp.spot > 0 && inp.paths !== false) {
     const wanted = [{ side: 'BuyLow', rows: allBuy }];
     if (basis) wanted.push({ side: 'SellHigh', rows: allSell });
     let refresh = false;
@@ -356,6 +363,8 @@ export function computeFrame(fs, inp) {
     buy,
     sell,
     all: allBuy,
+    allSell,
+    histVol: inp.history?.yearlyVol() ?? null,
     basis,
     horizonDays,
     riskFree: inp.riskFree,
@@ -377,8 +386,12 @@ export function computeFrame(fs, inp) {
   const market = { surface: ctx.surface, riskFree: ctx.riskFree, riskFreeBtc: ctx.riskFreeBtc };
   const base = fs.sides.BuyLow?.base ?? null;
   // Риск за горизонт — из приложенного слоя (pathLayer здесь ничего не считает).
-  if (inp.history) markHorizonRisk(buy, inp.history, inp.spot, horizonDays, ctx.riskFree, market);
-  if (ui.mode === 'strategy' && inp.history) {
+  if (inp.history && inp.paths !== false) {
+    markHorizonRisk(buy, inp.history, inp.spot, horizonDays, ctx.riskFree, market);
+    // Строки фронта — копии: риск за горизонт появился только что.
+    out.frontier = frontierWithMargins(buy);
+  }
+  if (ui.mode === 'strategy' && inp.history && inp.paths !== false) {
     out.strategy = computeStrategy({ rows: buy, history: inp.history, spot: inp.spot, horizonDays, riskFree: ctx.riskFree, market, base });
     if (out.strategy) {
       const list = out.strategy.rows;
