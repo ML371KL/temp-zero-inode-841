@@ -46,8 +46,8 @@ export const GROWTH_REFRESH_MS = 60_000;
 export const PATH_SLICE_MS = 25;
 /** Сколько новых строк досчитывается сразу, а не фоновой задачей. */
 const MISSING_SYNC = 24;
-/** У скольких строк стратегии считается рост: карточки и видимая часть таблицы. */
-const GROWTH_ROWS = 12;
+/** У скольких строк стратегии считается рост: карточки и таблица фронта. */
+const GROWTH_ROWS = 40;
 
 const SIDES = ['BuyLow', 'SellHigh'];
 const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());

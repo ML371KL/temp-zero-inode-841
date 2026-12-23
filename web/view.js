@@ -7,7 +7,7 @@ import { NEED } from './need.js';
 import { volAt } from './surface.js';
 import { YEAR_DAYS } from './quant.js';
 
-const offer = (r) => `${termName(r.duration)}, страйк${NB}${fmtUsd(r.strike)}`;
+const offer = (r) => `${r.isVip ? 'VIP, ' : ''}${termName(r.duration)}, страйк${NB}${fmtUsd(r.strike)}`;
 /** Цена, по которой реально достанется BTC: процент тоже конвертируется. */
 const entry = (r) => r.strike / (1 + r.i);
 const pp = (x) => `${fmtUsd(Math.abs(x) * 100, 1)}${NB}п.п.`;
@@ -54,7 +54,7 @@ export function decisionWords(frame, ui) {
       eye: 'Лучшая оферта сверх T-bill',
       big: fmtSigned(best.pay.edge, 1),
       cap: `годовых: ${offer(best)}`,
-      todo: [`Взять ${termName(best.duration)} со${NB}страйком ${fmtUsd(best.strike)}`, best.size?.example ? 'Сумма — по плохому исходу' : `Вложить ${fmtUsd(best.sum)}${NB}USDT`],
+      todo: [`Взять ${best.isVip ? 'VIP ' : ''}${termName(best.duration)} со${NB}страйком ${fmtUsd(best.strike)}`, best.size?.example ? 'Сумма — по плохому исходу' : `Вложить ${fmtUsd(best.sum)}${NB}USDT`],
       act:
         `${onSum(best)} сверх T-bill выходит около ${fmtMoney(best.money.gain)} за ${termName(best.duration)}, погрешность ±${pp(best.pay.edgeSd)} годовых. ` +
         `Шанс ${fmtPct(best.pConv, 0)} получить BTC по${NB}${fmtUsd(entry(best))}, плохой исход — минус ${fmtMoney(best.money.bad)}.`,
