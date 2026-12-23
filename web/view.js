@@ -388,7 +388,7 @@ export function whyHtml(frame, ui) {
     `</div><div><h2>Buy Low или лимитный ордер</h2><p>Лимитный ордер срабатывает от касания, оферта — только по цене в 08:00${NB}UTC. Поэтому он покупает вдвое чаще.</p>` +
     `<div class="br"><span>Лимит</span><div><i class="ok" style="width:100%"></i></div><em>${f.touch} из 100</em></div>` +
     `<div class="br"><span>Buy Low</span><div><i style="width:${(f.settle / f.touch) * 100}%"></i></div><em>${f.settle} из 100</em></div>` +
-    `<p class="sm">Страйк на ${fmtUsd(f.away * 100, 1)}${NB}% ниже цены, срок до двух суток, ${f.n} сделка за ${f.years} годы.</p></div>`
+    `<p class="sm">Страйк на ${fmtUsd(f.away * 100, 1)}${NB}% ниже цены, срок до двух суток, ${f.n} ${plural(f.n, 'сделка', 'сделки', 'сделок')} за ${f.years} годы.</p></div>`
   );
 }
 

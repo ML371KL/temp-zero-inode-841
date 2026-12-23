@@ -1,4 +1,4 @@
-// Сделки с опционами BTC на Deribit: по два окна в сутки, до 1000 сделок на окно. Публичные данные, без ключа.
+// Сделки с опционами BTC на Deribit: окно 09:00–14:00 UTC (до часа входа), до 1000 сделок в сутки. Публичные данные, без ключа.
 import { writeFileSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { gzipSync, gunzipSync } from 'node:zlib';
 const DAY = 86400000;
@@ -14,7 +14,7 @@ for (let d = from; d < to; d += DAY, i++) {
   const name = `trades/${new Date(d).toISOString().slice(0, 10)}.json.gz`;
   if (existsSync(name)) continue;
   const rows = [];
-  for (const [h0, h1] of [[9, 14], [14, 20]]) {
+  for (const [h0, h1] of [[9, 14]]) {
     for (let a = 0; a < 4; a++) {
       try {
         const u = `https://history.deribit.com/api/v2/public/get_last_trades_by_currency_and_time?currency=BTC&kind=option&start_timestamp=${d + h0 * 3600000}&end_timestamp=${d + h1 * 3600000}&count=1000&include_old=true`;

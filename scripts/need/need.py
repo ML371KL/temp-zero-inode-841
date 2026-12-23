@@ -63,7 +63,7 @@ def load(folder):
           for r in json.load(open(os.path.join(folder, 'dvol.json')))}   # r[1] — открытие дня, 00:00 UTC
     p = os.path.join(folder, 'fits.pkl')
     if os.path.exists(p):
-        fits = [(f[0], float(f[2]), float(f[3]), float(f[4]), float(f[5])) for f in pickle.load(open(p, 'rb'))]
+        fits = [(f[0], float(f[2]), float(f[3]), float(f[4]), float(f[5])) for f in pickle.load(open(p, 'rb'))]   # день, T, σ у денег, наклон, кривизна
     else:
         with gzip.open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fits.csv.gz'), 'rt') as fh:
             fits = [(r['day'], float(r['T']), float(r['a']), float(r['b']), float(r['c'])) for r in csv.DictReader(fh)]
@@ -162,35 +162,89 @@ def episodes(hit, t0, t1):
     return n
 
 
+def outcome(p, T, S0, ST, a, b, c, call, basis):
+    """Сделка с шансом p на улыбке (a, b, c). Итог при доле платы s, годовых: A + s·B, где A — потеря, B — плата за риск."""
+    F = S0 * np.exp(basis * T)
+    L = T * 365 + 20 / 1440
+    K = strike_for(p, F, T, a, b, c, call)
+    price = quote(F, K, T, a, b, c, call)[1]
+    if call:
+        i0 = np.exp(RB * L / 365) - 1
+        fair = 1 / (np.exp(-RB * L / 365) - price / F) - 1
+        keep, hold, hit = np.minimum(ST, K) / S0, ST / S0, ST >= K
+    else:
+        i0 = np.exp(RF * L / 365) - 1
+        fair = 1 / (np.exp(-RF * L / 365) - price / K) - 1
+        keep, hold, hit = np.minimum(1, ST / K), 1 + i0, ST <= K
+    # Итог: (1 + i0 + s·(fair − i0))·keep − hold.
+    return ((1 + i0) * keep - hold) / L * 365, (fair - i0) * keep / L * 365, hit, K
+
+
+def common(px, dv, fits, model, lo, hi, ref):
+    """Сделки общего отрезка (12.2024–12.2026): настоящая улыбка дня и модельная σ того же дня."""
+    out = []
+    for day, T, a, b, c in fits:
+        if not lo <= T * 365 < hi or day not in dv:
+            continue
+        t0 = utc(dt.date.fromisoformat(day), ENTRY_HOUR)
+        t1 = round((t0 + T * YEAR) / HOUR) * HOUR
+        S0, ST = px.at(t0), px.at(t1)
+        if S0 and ST:
+            out.append((T, S0, ST, a, b, c * a, dv[day] * math.exp(model[0] @ np.array(features(px, dv, day, t0, T, ref))), t0, t1))
+    return np.array(out).T
+
+
+def level(deals, model, call, block, boots, basis, pick=None):
+    """Поправка таблицы на настоящие улыбки: «нужно» по ним, делённое на «нужно» по модели, на одних и тех же сделках.
+
+    Модель даёт σ «обычного» дня, а в дни событий опционы дороже и цена ходит дальше: средняя плата за риск по
+    модели занижена (kb), средняя потеря завышена (ka) — страйк в такие дни стоит слишком близко. Поправка — ka/kb.
+    Где на общем отрезке меньше MIN_EVENTS независимых конвертаций, она берётся с соседней, более рискованной
+    ступени; нет и там — поправки нет.
+    """
+    T, S0, ST, a, b, c, am, t0, t1 = deals if pick is None else deals[:, pick]
+    day = ((t0 - t0.min()) / DAY).astype(int)
+    nd = day.max() + 1
+    rng = np.random.default_rng(841)
+    idx = (rng.integers(0, nd, (boots, max(1, nd // block)))[:, :, None] + np.arange(block)) % nd
+    res = []
+    for p in P:
+        Ar, Br, hit, _ = outcome(p, T, S0, ST, a, b, c, call, basis)
+        Am, Bm, *_ = outcome(p, T, S0, ST, am, model[1], model[2], call, basis)
+        x = dict(p=p, events=episodes(hit, t0, t1), real=-Ar.sum() / Br.sum(), model=-Am.sum() / Bm.sum(), k=1., sd=0.)
+        if x['events'] >= MIN_EVENTS:
+            by = [np.bincount(day, v, nd)[idx].sum(axis=(1, 2)) for v in (Ar, Br, Am, Bm)]
+            with np.errstate(all='ignore'):
+                q = by[0] / by[2] * by[3] / by[1]
+            x.update(ka=Ar.sum() / Am.sum(), kb=Br.sum() / Bm.sum(), k=x['real'] / x['model'], sd=float(np.std(np.log(q[q > 0]))))
+        res.append(x)
+    for j in range(len(P) - 2, -1, -1):
+        if res[j]['events'] < MIN_EVENTS:
+            res[j]['k'], res[j]['sd'] = res[j + 1]['k'], res[j + 1]['sd']
+    return res
+
+
 def table(px, dv, fits, call, boots, basis=BASIS):
     rng = np.random.default_rng(841)
     res = []
     for name, lo, hi, ref, block in TENORS:
         model = smile_model(px, dv, fits, lo, hi, ref)
+        deals = common(px, dv, fits, model, lo, hi, ref)
+        fix = level(deals, model, call, block, boots, basis)
         a, T, S0, ST, t0, t1 = sample(px, dv, model, name, ref)
         b, c = model[1], model[2]
-        F = S0 * np.exp(basis * T)
-        L = T * 365 + 20 / 1440
         row = dict(name=name, T=float(np.median(T) * 365), n=len(T), fits=model[3], err=model[4], cells=[])
         n = len(T)
         k = max(1, n // block)
         idx = (rng.integers(0, n, (boots, k))[:, :, None] + np.arange(block)) % n
-        for p in P:
-            K = strike_for(p, F, T, a, b, c, call)
-            price = quote(F, K, T, a, b, c, call)[1]
-            if call:
-                i0 = np.exp(RB * L / 365) - 1
-                fair = 1 / (np.exp(-RB * L / 365) - price / F) - 1
-                keep, hold, hit = np.minimum(ST, K) / S0, ST / S0, ST >= K
-            else:
-                i0 = np.exp(RF * L / 365) - 1
-                fair = 1 / (np.exp(-RF * L / 365) - price / K) - 1
-                keep, hold, hit = np.minimum(1, ST / K), 1 + i0, ST <= K
-            # Итог сделки при доле платы s: (1 + i0 + s·(fair − i0))·keep − hold = A + s·B
-            A, B = ((1 + i0) * keep - hold) / L * 365, (fair - i0) * keep / L * 365
-            need = -A.mean() / B.mean()
-            bs = np.sort(-A[idx].mean(axis=(1, 2)) / B[idx].mean(axis=(1, 2)))
-            row['cells'].append(dict(p=p, need=need, lo=float(np.quantile(bs, .05)), hi=float(np.quantile(bs, .95)), sd=float(bs.std()),
+        noise = rng.standard_normal(boots)
+        for p, f in zip(P, fix):
+            A, B, hit, K = outcome(p, T, S0, ST, a, b, c, call, basis)
+            need = -A.mean() / B.mean() * f['k']
+            bs = -A[idx].mean(axis=(1, 2)) / B[idx].mean(axis=(1, 2))
+            # Погрешность поправки — отдельный источник: она оценена на двух годах.
+            bs = np.sort(bs * f['k'] * np.exp(f['sd'] * noise))
+            row['cells'].append(dict(p=p, need=need, lo=float(np.quantile(bs, .05)), hi=float(np.quantile(bs, .95)), sd=float(bs.std()), fix=f,
                                      fact=float(hit.mean()), events=episodes(hit, t0, t1), market=float(A.mean() + B.mean()), pay=float(B.mean()), m=float(np.median(K / S0 - 1))))
         # Мало независимых случаев — своей оценки нет: берётся доля с соседней, более
         # рискованной ступени, если она выше. Иначе «почти не бывало» читалось бы как «бесплатно».
@@ -212,6 +266,38 @@ def show(title, t):
             f"{c['fact']*100:4.1f}  {c['need']*100:4.0f}{'*' if c['raw'] != c['need'] else ' '} ({c['lo']*100:.0f}…{c['hi']*100:.0f}) {c['events']}" for c in r['cells']))
 
 
+def show_level(title, t):
+    """Общий отрезок: «нужно» по настоящим улыбкам, по модели и после поправки; сама поправка (из неё потеря и плата)."""
+    print(f'\n{title}')
+    worst = 0
+    for r in t:
+        s = []
+        for c in r['cells']:
+            f = c['fix']
+            err = (f['model'] * f['k'] - f['real']) * 100
+            own = f['events'] >= MIN_EVENTS
+            worst = max(worst, abs(err))
+            s.append(f"P {f['p']*100:g}%: {f['real']*100:.0f} / {f['model']*100:.0f} → {f['model']*f['k']*100:.0f} (×{f['k']:.2f}±{f['k']*f['sd']:.2f}" + (f" = {f['ka']:.2f}/{f['kb']:.2f}" if own else ', соседняя') + f", случаев {f['events']})" + ('  !' if abs(err) > 5 else ''))
+        print(f"{r['name']:4} " + ' | '.join(s))
+    print(f'наибольшее расхождение {worst:.0f} п.')
+
+
+def cross(px, dv, fits, call, basis=BASIS):
+    """Проверка вне выборки: поправка — с одних кварталов, сверка — на других (по очереди). Ошибки «нужно», пункты."""
+    for name, lo, hi, ref, block in TENORS:
+        model = smile_model(px, dv, fits, lo, hi, ref)
+        deals = common(px, dv, fits, model, lo, hi, ref)
+        half = ((deals[7] - deals[7].min()) / DAY // 91) % 2
+        e = np.zeros((2, 3, len(P)))
+        for g in (0, 1):
+            f, o = (level(deals, model, call, block, 50, basis, half == x) for x in (g, 1 - g))
+            for j in range(len(P)):
+                kb = f[j].get('kb', 1)
+                e[g, :, j] = [(o[j]['model'] * k - o[j]['real']) * 100 for k in (1, 1 / kb, f[j]['k'])]
+        e = np.sqrt((e ** 2).mean(axis=0))
+        print(f'{name:4} ' + ' | '.join(f'P {p*100:g}%: {e[0, j]:.0f} → {e[1, j]:.0f} → {e[2, j]:.0f}' for j, p in enumerate(P)))
+
+
 def js(buy, sell, h):
     d = lambda ts: dt.datetime.fromtimestamp(ts / 1000, dt.timezone.utc).strftime('%Y-%m-%d')
     f = lambda x: f'{x:.4f}'.rstrip('0').rstrip('.')
@@ -230,6 +316,7 @@ def js(buy, sell, h):
 //   сделок, где конвертация случилась, events — сколько раз она случалась
 //   независимо. Меньше пяти случаев — берётся доля соседней, более рискованной
 //   ступени, если она выше.
+// Уровень приведён к настоящим улыбкам 12.2024–12.2026 (README, «Поправка»).
 
 export const NEED = {{
   from: '{FIRST.isoformat()}',
@@ -254,6 +341,12 @@ if __name__ == '__main__':
     sell = table(px, dv, fits, True, o.boot, o.basis)
     show('BUY LOW: доля платы, при которой сделки вышли в ноль к T-bill', buy)
     show('SELL HIGH: доля платы, при которой сделки вышли в ноль к удержанию BTC', sell)
+    show_level('Поправка на настоящие улыбки, BUY LOW (12.2024–12.2026): по улыбкам / по модели → после поправки', buy)
+    show_level('Поправка на настоящие улыбки, SELL HIGH', sell)
+    print('\nВне выборки, ошибка «нужно» в пунктах: без поправки → только плата → плата и потеря')
+    for call in (False, True):
+        print('SELL HIGH' if call else 'BUY LOW')
+        cross(px, dv, fits, call, o.basis)
     if o.out:
         open(o.out, 'w').write(js(buy, sell, h))
         print('записано', o.out)

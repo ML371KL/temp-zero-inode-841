@@ -204,4 +204,4 @@ export function payScale(rows, { maxP = 1 } = {}) {
  * Факт истории для блока «почему»: суточный Buy Low с шансом 15% и лимитный ордер
  * на той же цене до той же даты — сколько раз из ста купили (scripts/need/touch.py).
  */
-export const LIMIT_FACT = { touch: 34, settle: 15, away: 0.026, n: 751, years: '2024–2026' };
+export const LIMIT_FACT = { touch: 33, settle: 16, away: 0.026, n: 747, years: '2024–2026' };
