@@ -50,9 +50,11 @@ def expiry(name, d):
     if name == '8d':
         e = d + dt.timedelta(days=5)
         return e + dt.timedelta(days=(4 - e.weekday()) % 7)
-    t = d + dt.timedelta(days={'36d': 30, '64d': 58, '92d': 88}[name])
-    e = last_friday(t.year, t.month)
-    return e if (e - d).days >= {'36d': 20, '64d': 20, '92d': 70}[name] else None
+    # Месячные и квартальные серии рассчитываются в последнюю пятницу месяца: берётся
+    # та, что ближе всего к сроку ступени. Поэтому средний срок ступени и есть её имя.
+    target = int(name[:-1])
+    months = [(d.year + (d.month + k - 1) // 12, (d.month + k - 1) % 12 + 1) for k in range(6)]
+    return min((last_friday(y, m) for y, m in months), key=lambda e: abs((e - d).days - target))
 
 
 def load(folder):
@@ -116,7 +118,7 @@ def sample(px, dv, model, name, ref):
         day, dd = d.isoformat(), d
         d += dt.timedelta(days=1)
         e = expiry(name, dd)
-        if day not in dv or e is None:
+        if day not in dv:
             continue
         t0, t1 = utc(dd, ENTRY_HOUR), utc(e, 8)
         S0, ST = px.at(t0), px.at(t1)

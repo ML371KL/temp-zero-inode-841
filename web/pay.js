@@ -1,0 +1,193 @@
+// «Платят / нужно»: какую долю справедливой платы за риск даёт оферта и какая
+// доля нужна, чтобы такие сделки на истории вышли в ноль. Отсюда — преимущество
+// оферты, размер по плохому исходу и сравнение с лимитным ордером.
+// Модуль без DOM. Описание — docs/МАТЕМАТИКА.md, раздел 5а.
+
+import { NEED } from './need.js';
+import { YEAR_DAYS, normCdf, twapEffectiveT } from './quant.js';
+
+/** За пределами этого срока истории мало: оценки «нужно» нет, в советы оферта не идёт. */
+export const NEED_MAX_DAYS = 130;
+/** Комиссия спота Bybit без VIP — для лимитного ордера. */
+export const SPOT_FEE = 0.001;
+/** Преимущество, с которого панель советует оферту, а не «держать USDT»: 3 п.п. годовых. */
+export const EDGE_MIN = 0.03;
+/** На какую сумму показывать деньги, если своя не введена. */
+export const NOTIONAL_USDT = 10_000;
+export const NOTIONAL_BTC = 0.1;
+
+const lerpAt = (xs, ys, x) => {
+  if (x <= xs[0]) return ys[0];
+  const last = xs.length - 1;
+  if (x >= xs[last]) return ys[last];
+  let k = 1;
+  while (xs[k] < x) k++;
+  return ys[k - 1] + ((x - xs[k - 1]) / (xs[k] - xs[k - 1])) * (ys[k] - ys[k - 1]);
+};
+
+/**
+ * Доля платы, при которой такие сделки вышли в ноль: по вероятности — линейно,
+ * по сроку — линейно по логарифму. sd — погрешность той же оценки.
+ * Нет оценки (вероятность ниже 2,5%, срок длиннее 130 дней) — null.
+ */
+export function needShare(direction, tauDays, p, table = NEED) {
+  const side = direction === 'BuyLow' ? table.buy : table.sell;
+  if (!(tauDays > 0) || tauDays > NEED_MAX_DAYS || !(p >= table.p[0])) return null;
+  const x = side.tenors.map((t) => Math.log(t.days));
+  const at = (key) => lerpAt(x, side.tenors.map((t) => lerpAt(table.p, t[key], p)), Math.log(tauDays));
+  return { need: at('need'), sd: at('sd') };
+}
+
+/**
+ * Плата за риск у одной оферты.
+ *   i0   — процент T-bill (у Sell High — ставка по монете) за срок блокировки;
+ *   risk — справедливая плата за риск: справедливый процент минус i0;
+ *   paid — (процент − i0) / risk, need — сколько нужно для нуля;
+ *   edge — (paid − need)·risk в годовых, edgeSd — погрешность из-за need;
+ *   gain — то же за одну сделку, в долях вложенного.
+ */
+export function payFor(row, riskFree) {
+  const L = row.timing?.lockDays;
+  if (!(L > 0) || !Number.isFinite(riskFree) || !Number.isFinite(row.fairAprEff)) return null;
+  const i0 = Math.exp((riskFree * L) / YEAR_DAYS) - 1;
+  const risk = (row.fairAprEff * L) / YEAR_DAYS - i0;
+  if (!(risk > 1e-9)) return null;
+  const paid = (row.i - i0) / risk;
+  const n = needShare(row.direction, row.timing.tauDays, row.pRN);
+  const year = YEAR_DAYS / L;
+  if (!n) return { i0, risk, paid, need: null, needSd: null, gain: null, edge: null, edgeSd: null, why: row.timing.tauDays > NEED_MAX_DAYS ? 'срок' : 'шанс' };
+  const gain = (paid - n.need) * risk;
+  return { i0, risk, paid, need: n.need, needSd: n.sd, gain, edge: gain * year, edgeSd: n.sd * risk * year, why: '' };
+}
+
+/**
+ * Сумма, на которую считаются деньги строки.
+ *   amount — введённая сумма (USDT у Buy Low, BTC у Sell High), 0 — не введена;
+ *   bad    — «плохой исход не больше», USDT; 0 — не задан. Только у Buy Low;
+ *   stress — средняя потеря в худших 5% в долях суммы;
+ *   cap    — лимит биржи на страйк.
+ * wanted — сколько хочется положить: введённая сумма, урезанная до плохого
+ * исхода. fits — помещается ли она в лимит; без введённой суммы лимит не
+ * ограничивает. sum — сколько реально помещается: с неё считаются все деньги.
+ */
+export function sizeFor({ amount = 0, bad = 0, stress = null, cap = null, notional = NOTIONAL_USDT }) {
+  const entered = amount > 0;
+  const limit = cap > 0 ? cap : Infinity;
+  const byBad = bad > 0 && stress > 0 ? bad / stress : Infinity;
+  const wanted = Math.min(entered ? amount : byBad < Infinity ? Infinity : notional, byBad);
+  const fits = !entered || wanted <= limit * (1 + 1e-9);
+  // Ни суммы, ни плохого исхода: деньги показываются на условную сумму.
+  const sum = entered || byBad < Infinity ? Math.min(wanted, limit) : notional;
+  return { wanted, fits, sum, byBad: byBad < wanted * (1 + 1e-12) && byBad < Infinity, example: !entered && byBad === Infinity };
+}
+
+/**
+ * Шанс, что цена коснётся страйка до даты расчёта. Вероятность расчёта за
+ * страйком (по улыбке) умножается на отношение «касание / расчёт» логнормального
+ * мира с волатильностью этого страйка — принцип отражения со сносом базиса.
+ * На реальных улыбках 2024–2026 формула отличается от часовых минимумов и
+ * максимумов на 0–5 п.п. (scripts/need/touch.py).
+ */
+export function touchProbability({ direction, spot, forward, strike, sigma, T, p }) {
+  if (!(sigma > 0) || !(T > 0) || !(spot > 0) || !(strike > 0) || !(p >= 0)) return null;
+  const buy = direction === 'BuyLow';
+  if (buy ? strike >= spot : strike <= spot) return 1;
+  const v = sigma * Math.sqrt(T);
+  const m = Math.log(forward / spot) - (v * v) / 2;
+  const x = Math.log(strike / spot);
+  const sg = buy ? 1 : -1;
+  const end = normCdf((sg * (x - m)) / v);
+  if (!(end > 1e-12)) return Math.min(1, 2 * p);
+  const back = Math.exp((2 * m * x) / (v * v)) * normCdf((sg * (x + m)) / v);
+  return Math.min(1, Math.max(p, (p * (end + back)) / end));
+}
+
+/**
+ * Лимитный ордер на цене страйка до той же даты против этой оферты.
+ *
+ * Оба счёта — по ценам опционов, без прогноза, в долях вложенного на дату расчёта:
+ *   Buy Low   (1 + i)·(1 − Put/K);
+ *   лимит     не коснулась — деньги пролежали под wait (гибкий депозит биржи);
+ *             коснулась — куплен BTC по K, и до даты он в среднем растёт на базис.
+ *   Sell High (1 + i)·(F − Call)/спот;
+ *   лимит     не коснулась — BTC остаётся; коснулась — K USDT под wait.
+ * Среднее время до касания считается половиной срока. diff > 0 — лимит лучше.
+ */
+export function versusLimit(row, { spot, waitRate = 0, fee = SPOT_FEE } = {}) {
+  const tau = row.timing?.tauDays;
+  if (!(row.sigma > 0) || !(tau > 0) || !Number.isFinite(row.optionPrice) || !(spot > 0)) return null;
+  const T = tau / YEAR_DAYS;
+  const K = row.strike;
+  const F = row.forward;
+  const pTouch = touchProbability({ direction: row.direction, spot, forward: F, strike: K, sigma: row.sigma, T: twapEffectiveT(T), p: row.pRN });
+  const wait = (waitRate * tau) / YEAR_DAYS;
+  const carry = F / spot - 1;
+  let offer;
+  let limit;
+  if (row.direction === 'BuyLow') {
+    offer = (1 + row.i) * (1 - row.optionPrice / K);
+    limit = 1 + (1 - pTouch) * wait + pTouch * (wait / 2 + carry / 2 - fee);
+  } else {
+    offer = ((1 + row.i) * (F - row.optionPrice)) / spot;
+    // До касания — BTC (в среднем растёт на базис), после — USDT под wait.
+    limit = F / spot + pTouch * (K / spot) * (wait / 2 - carry / 2 - fee);
+  }
+  return { pTouch, pSettle: row.pRN, diff: limit - offer };
+}
+
+// ───────────────────────────────────────────────────────── решение словами
+
+/** Все поводы не советовать строку, кроме самого преимущества. */
+export function adviceBlock(r, maxP = 1) {
+  if (r.quoteStale || r.optionsStale || r.noRate) return 'устарела';
+  if (r.belowAlt) return 'ниже T-bill';
+  if (r.laddered) return 'перекос';
+  if (!r.pay || r.pay.edge == null) return r.pay?.why === 'срок' ? 'мало истории' : 'нет оценки';
+  if (!(r.pConv <= maxP)) return 'шанс выше порога';
+  if (r.fits === false) return 'не помещается';
+  return '';
+}
+
+/**
+ * Решение по офертам Buy Low — правилом, а не руками.
+ *   wait — нет данных или всё устарело, совета нет (reason — чего не хватает);
+ *   hold — держать USDT: none — ничего не окупается, small — лучшая добавляет
+ *          меньше EDGE_MIN;
+ *   take — преимущество EDGE_MIN и больше: оферта best и сумма best.sum.
+ */
+export function decide(rows, { maxP = 1, missing = '' } = {}) {
+  const live = rows.filter((r) => !(r.quoteStale || r.optionsStale || r.noRate));
+  if (missing || !live.length) return { state: 'wait', reason: missing || 'котировки устарели', best: null, list: [], live: 0, pays: 0, usable: 0 };
+  const pays = live.filter((r) => r.pay?.edge > 0 && !r.belowAlt && !r.laddered);
+  const list = pays.filter((r) => !adviceBlock(r, maxP)).sort((a, b) => b.pay.edge - a.pay.edge);
+  const best = list[0] ?? null;
+  return {
+    state: best && best.pay.edge >= EDGE_MIN ? 'take' : 'hold',
+    kind: best ? (best.pay.edge >= EDGE_MIN ? 'take' : 'small') : 'none',
+    reason: '',
+    best,
+    list,
+    live: live.length,
+    pays: pays.length,
+    // Окупающиеся, которые отсёк шанс и отсёк лимит, — чтобы это назвать.
+    overP: pays.filter((r) => !(r.pConv <= maxP)).length,
+    overCap: pays.filter((r) => r.pConv <= maxP && r.fits === false).length,
+    usable: list.length,
+  };
+}
+
+/**
+ * Шкала по срокам: у каждого срока — оферта с наибольшим преимуществом среди тех,
+ * что проходят порог шанса. Лимит здесь не отсекает: он назван рядом отдельно.
+ */
+export function payScale(rows, { maxP = 1 } = {}) {
+  const by = new Map();
+  for (const r of rows) {
+    if (r.quoteStale || r.optionsStale || r.noRate) continue;
+    let g = by.get(r.duration);
+    if (!g) by.set(r.duration, (g = { duration: r.duration, days: r.timing.yieldDays, tau: r.timing.tauDays, row: null, long: r.timing.tauDays > NEED_MAX_DAYS }));
+    if (r.laddered || r.pay?.edge == null || !(r.pConv <= maxP)) continue;
+    if (!g.row || r.pay.edge > g.row.pay.edge) g.row = r;
+  }
+  return [...by.values()].sort((a, b) => a.days - b.days);
+}

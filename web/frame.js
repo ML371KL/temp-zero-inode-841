@@ -1,16 +1,15 @@
 // Вычисления одного кадра панели — без DOM. app.js зовёт computeFrame раз в
 // секунду и рисует результат; тот же код гоняет замер кадра в Node.
 //
-// Самое дорогое здесь — траекторный слой: прогон каждой оферты по полутора
-// тысячам траекторий на весь горизонт. Каждую секунду он не нужен: его входы
-// (спот, время до сеттлмента, ставки лестниц) за секунду почти не меняются.
-// Поэтому слой хранится в кэше по сторонам и пересчитывается фоновой задачей
-// кусками не длиннее PATH_SLICE_MS: раз в PATH_REFRESH_MS или сразу, когда
-// сменились входы, от которых он зависит целиком (горизонт, сценарий,
-// альтернативная ставка, история, состав строк). Пока задача идёт, кадр
-// показывает последний готовый результат; если готового для этих входов нет
-// вовсе — кадр помечается неготовым, и панель не перерисовывает блоки, пока
-// задача не закончит (без мигания и без чисел от чужого горизонта).
+// Самое дорогое здесь — траекторный слой: построение траекторий и прогон каждой
+// оферты по двум тысячам из них. Каждую секунду он не нужен: его входы за
+// секунду почти не меняются. Поэтому слой считается фоновой задачей кусками не
+// длиннее PATH_SLICE_MS и хранится в кэше по сторонам. Входы двух видов:
+//   — меняющие смысл чисел (горизонт, рост, альтернативная ставка, история):
+//     прошлый результат не годится, кадр помечается неготовым, и блоки с
+//     траекториями не перерисовываются, пока задача не закончит;
+//   — обновляющиеся сами (новый снимок опционов раз в минуту, ставки и цена):
+//     слой пересчитывается в фоне, а на экране до конца задачи — прошлый.
 //
 // Ключ кэша — строка оферты (продукт, страйк), а не непрерывные величины:
 // ключ от времени или спота был бы течью, а не кэшем.
@@ -27,28 +26,38 @@ import {
   pickExitAnchors,
   pickStrategyCards,
   markHorizonRisk,
-  sampleCagr,
   laddersFrom,
   runProduct,
+  growthBands,
+  annualize,
+  isStale,
   markSubscriptionFront,
 } from './model.js';
-import { settlementSchedule } from './quant.js';
+import { settlementSchedule, YEAR_DAYS } from './quant.js';
 import { atmVarianceCurve, surfaceAt } from './surface.js';
+import { decide, payScale } from './pay.js';
+import { termKey, matchTerms } from './terms.js';
 
 /** Как часто обновлять траекторный слой при неизменных входах. */
 export const PATH_REFRESH_MS = 10_000;
+/** Как часто пересчитывать «при каком росте BTC лучше» у показанных строк. */
+export const GROWTH_REFRESH_MS = 60_000;
 /** Длина одного куска фоновой задачи. */
-export const PATH_SLICE_MS = 40;
+export const PATH_SLICE_MS = 25;
 /** Сколько новых строк досчитывается сразу, а не фоновой задачей. */
 const MISSING_SYNC = 24;
+/** У скольких строк стратегии считается рост: карточки и видимая часть таблицы. */
+const GROWTH_ROWS = 12;
 
 const SIDES = ['BuyLow', 'SellHigh'];
 const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
 export function createFrameState() {
   return {
-    // По стороне: { sig, at, results: Map(ключ строки → прогон) }.
+    // По стороне: { sig, soft, at, base, results: Map(ключ строки → прогон) }.
     sides: { BuyLow: null, SellHigh: null },
+    // Рост BTC у строк стратегии: { sig, rows: Map(ключ → { at, value }) }.
+    growth: { sig: '', rows: new Map() },
     job: null,
     // Замеры: сколько длились куски задачи и сколько раз слой пересчитывался.
     stats: { jobs: 0, slices: 0, maxSliceMs: 0, syncRows: 0 },
@@ -57,28 +66,31 @@ export function createFrameState() {
 
 const rowKey = (r) => `${r.productId}|${r.strike}`;
 
-/** Всё, от чего траекторный слой зависит целиком. */
+/** Входы, со сменой которых прошлый результат теряет смысл. */
 function signature(ctx) {
-  return `${ctx.horizonDays}|${ctx.riskFree}|${ctx.history?.uid ?? ''}:${ctx.history?.scenarioKey ?? ''}`;
+  return `${ctx.horizonDays}|${ctx.riskFree}|${ctx.cagr}|${ctx.history?.uid ?? ''}|${ctx.surface ? 'smile' : 'none'}`;
 }
 
 /**
  * Задача на пересчёт: снимок строк (только поля, нужные прогону), группы
- * «продукт, τ» и лестницы на момент постановки. Считается кусками.
+ * «продукт, τ» и лестницы на момент постановки. Считается кусками: сначала
+ * траектории (если снимок опционов новый), потом оферты.
  */
 function makeJob(fs, need, ctx, at) {
-  const base = ctx.history?.scenarioPaths(ctx.horizonDays) ?? null;
   const tasks = [];
   const sides = {};
+  const market = { surface: ctx.surface, riskFree: ctx.riskFree, riskFreeBtc: ctx.riskFreeBtc };
   for (const { side, rows } of need) {
     const snap = rows.map((r) => ({
       productId: r.productId,
       direction: r.direction,
       strike: r.strike,
       apy: r.apy,
+      offerVol: r.offerVol,
+      sigmaAtm: r.sigmaAtm,
       timing: r.timing,
     }));
-    const ladders = laddersFrom(snap, ctx.spot);
+    const ladders = laddersFrom(snap, ctx.spot, market);
     const groups = new Map();
     for (const r of snap) {
       const gk = `${r.productId}|${r.timing.tauDays}`;
@@ -89,37 +101,92 @@ function makeJob(fs, need, ctx, at) {
     for (const list of groups.values()) {
       tasks.push({ side, list, ladder: ladders.get(`${list[0].productId}|${side}`) });
     }
-    sides[side] = { sig: signature(ctx), at, results: new Map(), keys: snap.length };
+    sides[side] = { sig: signature(ctx), soft: ctx.optionsAt, at, base: null, ladders, results: new Map() };
+  }
+  // Траектории того же снимка опционов уже построены — берутся готовые.
+  const ready = SIDES.map((s) => fs.sides[s]).find((e) => e && e.sig === signature(ctx) && e.soft === ctx.optionsAt);
+  let build = null;
+  if (!ready) {
+    ctx.history.useScenario({ cagr: ctx.cagr, surface: ctx.surface, spot: ctx.spot, now: at, id: `${ctx.optionsAt}` });
+    build = ctx.history.buildScenario(ctx.horizonDays);
   }
   fs.stats.jobs++;
-  return { tasks, next: 0, sides, base, spot: ctx.spot, horizonDays: ctx.horizonDays, riskFree: ctx.riskFree };
+  return { kind: 'paths', tasks, next: 0, sides, build, base: ready?.base ?? null, spot: ctx.spot, horizonDays: ctx.horizonDays, riskFree: ctx.riskFree };
+}
+
+/** Задача «при каком росте BTC стратегия лучше» для показанных строк. */
+function makeGrowthJob(fs, rows, ctx, at) {
+  const entry = fs.sides.BuyLow;
+  const groups = new Map();
+  for (const r of rows) {
+    let g = groups.get(r.productId);
+    if (!g) groups.set(r.productId, (g = []));
+    g.push({ productId: r.productId, direction: r.direction, strike: r.strike, apy: r.apy, timing: r.timing });
+  }
+  return {
+    kind: 'growth',
+    tasks: [...groups.values()],
+    next: 0,
+    at,
+    sig: signature(ctx),
+    out: new Map(),
+    base: entry.base,
+    ladders: entry.ladders,
+    spot: ctx.spot,
+    horizonDays: ctx.horizonDays,
+    riskFree: ctx.riskFree,
+  };
 }
 
 /**
- * Один кусок фоновой задачи: группы продуктов, пока не вышло время. Возвращает
- * true, когда задача закончена и результат опубликован.
+ * Один кусок фоновой задачи, пока не вышло время. Возвращает true, когда задача
+ * закончена и результат опубликован.
  */
 export function runPathSlice(fs, budgetMs = PATH_SLICE_MS) {
   const job = fs.job;
   if (!job) return true;
   const t0 = now();
-  while (job.next < job.tasks.length) {
+  const over = () => now() - t0 >= budgetMs;
+  let paused = false;
+  while (job.build) {
+    const step = job.build.next();
+    if (step.done) {
+      job.base = step.value ?? null;
+      job.build = null;
+    }
+    if (over()) {
+      paused = true;
+      break;
+    }
+  }
+  while (!paused && job.next < job.tasks.length) {
     const t = job.tasks[job.next++];
-    const sched = settlementSchedule(t.list[0].timing, job.horizonDays);
-    const res = job.base
-      ? runProduct({ rows: t.list, base: job.base, sched, ladder: t.ladder, spot: job.spot, horizonDays: job.horizonDays, riskFree: job.riskFree })
-      : t.list.map(() => null);
-    const out = job.sides[t.side].results;
-    t.list.forEach((r, j) => out.set(rowKey(r), res[j]));
-    if (now() - t0 >= budgetMs) break;
+    if (job.kind === 'growth') {
+      const ladder = job.ladders.get(`${t[0].productId}|BuyLow`);
+      const res = growthBands({ rows: t, base: job.base, ladder, spot: job.spot, horizonDays: job.horizonDays, riskFree: job.riskFree });
+      t.forEach((r, j) => job.out.set(rowKey(r), { at: job.at, value: res[j] }));
+    } else {
+      const sched = settlementSchedule(t.list[0].timing, job.horizonDays);
+      const res = job.base
+        ? runProduct({ rows: t.list, base: job.base, sched, ladder: t.ladder, spot: job.spot, horizonDays: job.horizonDays, riskFree: job.riskFree })
+        : t.list.map(() => null);
+      const out = job.sides[t.side].results;
+      t.list.forEach((r, j) => out.set(rowKey(r), res[j]));
+    }
+    if (over()) break;
   }
   const spent = now() - t0;
   fs.stats.slices++;
   fs.stats.maxSliceMs = Math.max(fs.stats.maxSliceMs, spent);
-  if (job.next < job.tasks.length) return false;
-  // Публикуется целиком и сразу по обеим сторонам: таблицы и карточки не
-  // увидят наполовину обновлённый слой.
-  for (const side of Object.keys(job.sides)) fs.sides[side] = job.sides[side];
+  if (job.build || job.next < job.tasks.length) return false;
+  if (job.kind === 'growth') {
+    // Держатся только строки последнего запроса: иначе карта росла бы с ценой.
+    fs.growth = { sig: job.sig, rows: job.out };
+  } else {
+    // Публикуется целиком и сразу по обеим сторонам: таблицы и карточки не
+    // увидят наполовину обновлённый слой.
+    for (const side of Object.keys(job.sides)) fs.sides[side] = { ...job.sides[side], base: job.base };
+  }
   fs.job = null;
   return true;
 }
@@ -144,8 +211,7 @@ function attach(fs, side, rows, ctx, at) {
   if (lost.length) {
     // Новый страйк в лестнице — досчитать его сразу: это несколько строк.
     // Лестница — по всем строкам кадра, как и в фоновом пересчёте.
-    const base = ctx.history.scenarioPaths(ctx.horizonDays);
-    const ladders = laddersFrom(rows, ctx.spot);
+    const ladders = laddersFrom(rows, ctx.spot, { surface: ctx.surface, riskFree: ctx.riskFree, riskFreeBtc: ctx.riskFreeBtc });
     const groups = new Map();
     for (const r of lost) {
       const gk = `${r.productId}|${r.timing.tauDays}`;
@@ -155,8 +221,8 @@ function attach(fs, side, rows, ctx, at) {
     }
     for (const list of groups.values()) {
       const sched = settlementSchedule(list[0].timing, ctx.horizonDays);
-      const res = base
-        ? runProduct({ rows: list, base, sched, ladder: ladders.get(`${list[0].productId}|${side}`), spot: ctx.spot, horizonDays: ctx.horizonDays, riskFree: ctx.riskFree })
+      const res = entry.base
+        ? runProduct({ rows: list, base: entry.base, sched, ladder: ladders.get(`${list[0].productId}|${side}`), spot: ctx.spot, horizonDays: ctx.horizonDays, riskFree: ctx.riskFree })
         : list.map(() => null);
       list.forEach((r, j) => {
         r.path = res[j];
@@ -166,43 +232,54 @@ function attach(fs, side, rows, ctx, at) {
     }
     fs.stats.syncRows += lost.length;
   }
-  return at - entry.at >= PATH_REFRESH_MS ? 'refresh' : 'ok';
+  return at - entry.at >= PATH_REFRESH_MS || entry.soft !== ctx.optionsAt ? 'refresh' : 'ok';
 }
 
 /**
- * Предпосылки о рынке: рост центральной линии (введённый или по выборке) и
- * кривая ATM-дисперсии с опционов. Ключ сценария включает момент загрузки
- * опционов: кривая живёт минуту.
+ * Рост BTC: введённый или, если поле пусто, вровень с альтернативной ставкой —
+ * тот же геометрический темп, что у «держать USDT» за горизонт. Прежнее «среднее
+ * по истории» зависело от двух цен, первой и последней, и ходило за рынком:
+ * 36% на вершине октября 2025-го, 4,6% на дне 5 декабря 2026-го.
  */
-function applyScenario(history, surface, optionsAt, cagrText, at) {
-  if (!history) return { scenarioInfo: null, varCurve: null };
-  const auto = sampleCagr(history);
+export function growthAssumption(cagrText, riskFree, horizonDays) {
+  const auto = annualize(1 + ((riskFree ?? 0) * horizonDays) / YEAR_DAYS, horizonDays);
   const typed = cagrText === '' || cagrText == null ? null : Number(cagrText) / 100;
   // Ниже −95% годовых считать нечего; сверху — десятикратный рост.
-  const cagr = Number.isFinite(typed) ? Math.min(Math.max(typed, -0.95), 10) : auto;
-  const varCurve = surface ? atmVarianceCurve(surfaceAt(surface, at)) : null;
-  history.useScenario({ cagr, curve: varCurve, id: `${optionsAt}|${varCurve?.points.length ?? 0}` });
-  return { scenarioInfo: { cagr, auto, typed: Number.isFinite(typed) }, varCurve };
+  const ok = typed != null && Number.isFinite(typed);
+  return { cagr: ok ? Math.min(Math.max(typed, -0.95), 10) : auto, auto, typed: ok };
 }
 
 /**
  * Кадр целиком.
  *
  * inp: products, quotes, now (мс), spot, surface, optionsAt, history,
- *      riskFree (альтернативная ставка), riskFreeBtc, stats (сводка перцентилей),
- *      ui: { vip, amount, maxP, measure, mode, horizon, cagr, durations, convQty },
+ *      riskFree (альтернативная ставка; null — неизвестна, советов нет),
+ *      riskFreeBtc, stats (сводка перцентилей),
+ *      ui: { vip, amount, bad, maxP, measure, mode, horizon, cagr, terms, convQty },
  *      basis — себестоимость BTC (null, если не введена).
  */
 export function computeFrame(fs, inp) {
   const { ui } = inp;
   const at = inp.now;
   const horizonDays = Number(ui.horizon) || 90;
-  const { scenarioInfo, varCurve } = applyScenario(inp.history, inp.surface, inp.optionsAt, ui.cagr, at);
-  const ctx = { history: inp.history, spot: inp.spot, horizonDays, riskFree: inp.riskFree ?? 0 };
+  const scenarioInfo = inp.history ? growthAssumption(ui.cagr, inp.riskFree, horizonDays) : null;
+  const surface = inp.surface ? surfaceAt(inp.surface, at) : null;
+  const varCurve = surface ? atmVarianceCurve(surface) : null;
+  const ctx = {
+    history: inp.history,
+    spot: inp.spot,
+    horizonDays,
+    riskFree: inp.riskFree ?? 0,
+    riskFreeBtc: inp.riskFreeBtc ?? 0,
+    cagr: scenarioInfo?.cagr ?? null,
+    // Вырожденная поверхность (меньше двух экспираций) — это отсутствие данных.
+    surface: varCurve ? surface : null,
+    optionsAt: inp.optionsAt,
+  };
 
   const build = (direction) => {
     if (!inp.spot || !inp.products?.length) return [];
-    const rows = buildRows({
+    return buildRows({
       products: inp.products,
       quotes: inp.quotes,
       direction,
@@ -213,36 +290,25 @@ export function computeFrame(fs, inp) {
       riskFree: inp.riskFree,
       riskFreeBtc: inp.riskFreeBtc,
       amount: direction === 'BuyLow' ? Number(ui.amount) || 0 : Number(ui.convQty) || 0,
+      bad: Number(ui.bad) || 0,
       vip: ui.vip,
       measure: ui.measure,
       stats: inp.stats,
       horizonDays,
       paths: false,
     });
-    const allowed = new Set(ui.durations ?? []);
-    if (!allowed.size) return rows;
-    // Фильтр по срокам не должен терять счётчики: они висят на массиве.
-    const kept = rows.filter((r) => allowed.has(r.duration));
-    // Фронт подписки — заново среди оставшихся строк: посчитанный до фильтра,
-    // он мог не иметь ни одной точки среди них, и таблица фронта, линия на
-    // графике и плашки «Парето» пропадали.
-    markSubscriptionFront(kept);
-    kept.staleCount = kept.filter((r) => r.quoteStale).length;
-    kept.optionsStale = rows.optionsStale;
-    kept.optionsAgeMs = rows.optionsAgeMs;
-    return kept;
   };
-  const buy = build('BuyLow');
-  const sell = build('SellHigh');
+  // Траекторный слой считается по всем строкам, фильтр сроков — после: иначе
+  // каждое нажатие на срок ставило бы новый пересчёт.
+  const allBuy = build('BuyLow');
+  const allSell = build('SellHigh');
   const basis = inp.basis > 0 ? inp.basis : null;
 
-  // Траекторный слой: Buy Low нужен всегда (риск за горизонт), Sell High — когда
-  // введена себестоимость.
   let ready = true;
   const need = [];
   if (inp.history && inp.spot > 0) {
-    const wanted = [{ side: 'BuyLow', rows: buy }];
-    if (basis) wanted.push({ side: 'SellHigh', rows: sell });
+    const wanted = [{ side: 'BuyLow', rows: allBuy }];
+    if (basis) wanted.push({ side: 'SellHigh', rows: allSell });
     let refresh = false;
     for (const w of wanted) {
       if (!w.rows.length) continue;
@@ -252,33 +318,78 @@ export function computeFrame(fs, inp) {
       need.push(w);
     }
     // Задача ставится, если её нет; если входы сменились, а идёт задача на
-    // прежние — она заменяется новой.
+    // прежние (или на рост строк) — она заменяется новой.
     const sig = signature(ctx);
-    const stale = fs.job && Object.values(fs.job.sides).some((x) => x.sig !== sig);
-    if ((refresh && !fs.job) || stale || (!ready && !fs.job)) fs.job = makeJob(fs, need, ctx, at);
+    const other = fs.job && (fs.job.kind !== 'paths' || Object.values(fs.job.sides).some((x) => x.sig !== sig) || need.some((w) => !fs.job.sides[w.side]));
+    if (need.length && ((refresh && !fs.job) || (!ready && (!fs.job || other)) || (fs.job?.kind === 'paths' && other))) fs.job = makeJob(fs, need, ctx, at);
   }
 
+  // Фильтр сроков. Фронт подписки — заново среди оставшихся строк.
+  const terms = new Set(ui.terms ?? []);
+  const filtered = (rows) => {
+    if (!terms.size) return rows;
+    const kept = rows.filter((r) => matchTerms(terms, r.duration, r.timing));
+    markSubscriptionFront(kept);
+    kept.staleCount = kept.filter((r) => r.quoteStale).length;
+    kept.optionsStale = rows.optionsStale;
+    kept.optionsAgeMs = rows.optionsAgeMs;
+    kept.noRate = rows.noRate;
+    return kept;
+  };
+  const buy = filtered(allBuy);
+  const sell = filtered(allSell);
+
+  const missing = !inp.spot
+    ? 'нет цены BTC'
+    : !inp.products?.length || !allBuy.length
+      ? 'нет оферт'
+      : inp.riskFree == null
+        ? 'неизвестна ставка T-bill'
+        : allBuy.optionsStale
+          ? 'нет свежих цен опционов'
+          : allBuy.every(isStale)
+            ? 'котировки устарели'
+            : '';
   const out = {
     ready,
+    missing,
     buy,
     sell,
+    all: allBuy,
     basis,
     horizonDays,
     riskFree: inp.riskFree,
     scenarioInfo,
     varCurve,
-    jobPending: Boolean(fs.job),
+    surface,
+    // Решение первого экрана и шкала от траекторий не зависят.
+    decision: decide(buy, { maxP: ui.maxP, missing: missing || (buy.length ? '' : 'в выбранных сроках нет оферт') }),
+    scale: payScale(buy, { maxP: ui.maxP }),
+    best: pickBest({ rows: buy, maxP: ui.maxP }),
+    anchors: pickAnchors(buy, { measure: ui.measure, riskFree: inp.riskFree }),
+    frontier: frontierWithMargins(buy),
   };
-  if (!ready) return out;
+  if (!ready) {
+    out.jobPending = Boolean(fs.job);
+    return out;
+  }
 
+  const market = { surface: ctx.surface, riskFree: ctx.riskFree, riskFreeBtc: ctx.riskFreeBtc };
+  const base = fs.sides.BuyLow?.base ?? null;
   // Риск за горизонт — из приложенного слоя (pathLayer здесь ничего не считает).
-  if (inp.history) markHorizonRisk(buy, inp.history, inp.spot, horizonDays, ctx.riskFree);
-  out.best = pickBest({ rows: buy, maxP: ui.maxP });
-  out.anchors = pickAnchors(buy, { measure: ui.measure, riskFree: inp.riskFree });
-  out.frontier = frontierWithMargins(buy, ctx.riskFree);
-  if (ui.mode === 'strategy') {
-    out.strategy = computeStrategy({ rows: buy, history: inp.history, spot: inp.spot, horizonDays, riskFree: ctx.riskFree });
-    out.strategyCards = out.strategy ? pickStrategyCards(out.strategy.rows) : [];
+  if (inp.history) markHorizonRisk(buy, inp.history, inp.spot, horizonDays, ctx.riskFree, market);
+  if (ui.mode === 'strategy' && inp.history) {
+    out.strategy = computeStrategy({ rows: buy, history: inp.history, spot: inp.spot, horizonDays, riskFree: ctx.riskFree, market, base });
+    if (out.strategy) {
+      const list = out.strategy.rows;
+      out.strategyCards = pickStrategyCards(list);
+      const shown = [...new Set([...out.strategyCards, ...out.strategy.near, ...list])].slice(0, GROWTH_ROWS);
+      const sig = signature(ctx);
+      const known = fs.growth.sig === sig ? fs.growth.rows : new Map();
+      for (const r of shown) r.growth = known.get(rowKey(r))?.value ?? null;
+      const old = shown.some((r) => !known.has(rowKey(r)) || at - known.get(rowKey(r)).at >= GROWTH_REFRESH_MS);
+      if (old && base && !fs.job) fs.job = makeGrowthJob(fs, shown, ctx, at);
+    }
   }
   if (basis) {
     const analyzed = analyzeSellHigh({
@@ -290,13 +401,16 @@ export function computeFrame(fs, inp) {
       measure: ui.measure,
       horizonDays,
       riskFree: ctx.riskFree,
+      market,
+      hold: fs.sides.SellHigh?.base?.hold ?? null,
     });
     out.analyzed = analyzed;
     out.bestSell = pickBestSell({ rows: analyzed });
     out.exitFront = exitFrontier(analyzed);
     out.exitAnchors = pickExitAnchors(analyzed);
   }
+  out.jobPending = Boolean(fs.job);
   return out;
 }
 
-export { SIDES };
+export { SIDES, termKey };

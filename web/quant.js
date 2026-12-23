@@ -531,7 +531,7 @@ export const STRESS_LEVEL = 0.05;
  * p — вероятность конвертации той же меры (из улыбки); условная потеря — это
  * безусловная, делённая на неё. Без p берётся логнормальная N(∓d₂).
  */
-export function rnLossProfile({ direction, forward, strike, sigma, Teff, spot, level = STRESS_LEVEL, p: pGiven = null }) {
+export function rnLossProfile({ direction, forward, strike, sigma, Teff, spot, level = STRESS_LEVEL, p: pGiven = null, stress = null }) {
   if (!(sigma > 0) || !(Teff > 0) || !(strike > 0) || !(forward > 0)) return null;
   const v = sigma * Math.sqrt(Teff);
   const d1 = (Math.log(forward / strike) + (v * v) / 2) / v;
@@ -540,6 +540,9 @@ export function rnLossProfile({ direction, forward, strike, sigma, Teff, spot, l
   const price = direction === 'BuyLow' ? black76Put(forward, strike, sigma, Teff) : black76Call(forward, strike, sigma, Teff);
   const p = Number.isFinite(pGiven) ? pGiven : direction === 'BuyLow' ? normCdf(-d2) : normCdf(d2);
   // Потеря в худших level исходов — средняя, а не квантиль (ожидаемый дефицит).
+  // Панель передаёт готовое число по всей улыбке (stress, см. smile.js): глубокие
+  // падения рынок оценивает дороже, чем волатильность одного страйка, и число
+  // ниже было занижено на 22–39%. Без улыбки — логнормальный мир на σ страйка.
   // Квантиль у осторожных оферт всегда нуль: при P(конв) ≤ 5% в худшие 5% исходов
   // страйк не попадает вовсе, и число ничего не говорило. Логнормально, как
   // прежний квантиль: граница худших исходов q = F·exp(σ√T·z − σ²T/2).
@@ -558,7 +561,7 @@ export function rnLossProfile({ direction, forward, strike, sigma, Teff, spot, l
     expected: price / base,
     conditional: p > 1e-9 ? price / base / p : null,
     // Поле по-прежнему зовётся stress, но это средняя потеря в худших level.
-    stress: Math.max(0, tail) / level / base,
+    stress: Number.isFinite(stress) ? stress : Math.max(0, tail) / level / base,
   };
 }
 
@@ -684,6 +687,61 @@ export function martingaleShift(shifted, targetGross) {
   for (const r of shifted) acc += Math.exp(r);
   const mean = acc / shifted.length;
   return mean > 0 ? Math.log(targetGross / mean) : 0;
+}
+
+/**
+ * Масштаб исторической выборки по цене пута «на деньгах».
+ *
+ * σ опциона — это цена, а не стандартное отклонение. У BTC много мелких движений
+ * и редкие крупные: выборка, растянутая до стандартного отклонения, равного σ,
+ * оценивает пут у цены на 9–15% дешевле рынка (сроки до 8 дней), и «ожидаемый
+ * чистый» показывал плюс там, где минус. Поэтому масштаб s ищется из условия
+ *   E[(1 − e^{s·a}/M)⁺] = target,   M = E[e^{s·a}],
+ * где a — выборка без среднего в единицах своего отклонения, target — цена пута
+ * со страйком F в долях F. Метод Ньютона с производной по s; guess — масштаб
+ * прошлого кадра (хватает одного-двух шагов).
+ * std — стандартизованная ОТСОРТИРОВАННАЯ выборка. Возвращает { s, mean: M }.
+ */
+export function scaleToPut(std, target, guess) {
+  const n = std?.length ?? 0;
+  if (!n || !(target > 0) || !(target < 1) || !(guess > 0)) return null;
+  const at = (s) => {
+    let m = 0;
+    let dm = 0;
+    for (let j = 0; j < n; j++) {
+      const e = Math.exp(std[j] * s);
+      m += e;
+      dm += std[j] * e;
+    }
+    m /= n;
+    dm /= n;
+    // Пут платит на левом краю: выборка отсортирована, дальше первого e ≥ M — ноль.
+    let v = 0;
+    let dv = 0;
+    for (let j = 0; j < n; j++) {
+      const e = Math.exp(std[j] * s);
+      if (e >= m) break;
+      v += 1 - e / m;
+      dv -= (e / m) * (std[j] - dm / m);
+    }
+    return { v: v / n, dv: dv / n, m };
+  };
+  let lo = 0;
+  let hi = Infinity;
+  let s = guess;
+  for (let k = 0; k < 60; k++) {
+    const f = at(s);
+    const err = f.v - target;
+    if (Math.abs(err) <= 1e-12 * Math.max(1, target)) return { s, mean: f.m };
+    if (err > 0) hi = s;
+    else lo = s;
+    let next = f.dv > 0 ? s - err / f.dv : NaN;
+    // Цена пута растёт с масштабом: шаг Ньютона вне вилки заменяется делением.
+    if (!(next > lo) || !(next < hi)) next = Number.isFinite(hi) ? (lo + hi) / 2 : s * 2;
+    if (Math.abs(next - s) <= 1e-14 * s) return { s, mean: f.m };
+    s = next;
+  }
+  return { s, mean: at(s).m };
 }
 
 // Среднее значение множителя цены на горизонте: E[S_T]/S_0 по выборке.
