@@ -12,6 +12,18 @@ export const NEED_MAX_DAYS = 130;
 export const SPOT_FEE = 0.001;
 /** Преимущество, с которого панель советует оферту, а не «держать USDT»: 3 п.п. годовых. */
 export const EDGE_MIN = 0.03;
+/** Сколько независимых отрезков истории нужно, чтобы строить фронт стратегии. */
+export const MIN_STRATEGY_SPANS = 10;
+
+/**
+ * Строка непригодна для советов: истекла её котировка, устарел снимок опционов,
+ * у её даты расчёта нет цен опционов или неизвестна альтернативная ставка. Одна
+ * проверка на все места отбора.
+ */
+export function isStale(r) {
+  return Boolean(r?.quoteStale || r?.optionsStale || r?.noQuotes || r?.noRate);
+}
+
 /** На какую сумму показывать деньги, если своя не введена. */
 export const NOTIONAL_USDT = 10_000;
 export const NOTIONAL_BTC = 0.1;
@@ -140,7 +152,7 @@ export function versusLimit(row, { spot, waitRate = 0, fee = SPOT_FEE } = {}) {
 
 /** Все поводы не советовать строку, кроме самого преимущества. */
 export function adviceBlock(r, maxP = 1) {
-  if (r.quoteStale || r.optionsStale || r.noRate) return 'устарела';
+  if (isStale(r)) return 'устарела';
   if (r.belowAlt) return 'ниже T-bill';
   if (r.laddered) return 'перекос';
   if (!r.pay || r.pay.edge == null) return r.pay?.why === 'срок' ? 'мало истории' : 'нет оценки';
@@ -149,32 +161,74 @@ export function adviceBlock(r, maxP = 1) {
   return '';
 }
 
+/** Преимущество, при котором оферту можно советовать: от 3 п.п. и не меньше собственной погрешности. */
+export function worthTaking(pay) {
+  return pay?.edge >= EDGE_MIN && !(pay.edgeSd > pay.edge);
+}
+
+/** Из двух продуктов с одной датой и страйком (обычный и VIP) — тот, где преимущество больше. */
+export function dropTwins(rows) {
+  const best = new Map();
+  for (const r of rows) {
+    const key = `${r.direction}|${r.timing.settle ?? r.duration}|${r.strike}`;
+    const prev = best.get(key);
+    if (!prev || (r.pay?.edge ?? -Infinity) > (prev.pay?.edge ?? -Infinity)) best.set(key, r);
+  }
+  return rows.filter((r) => best.get(`${r.direction}|${r.timing.settle ?? r.duration}|${r.strike}`) === r);
+}
+
 /**
  * Решение по офертам Buy Low — правилом, а не руками.
- *   wait — нет данных или всё устарело, совета нет (reason — чего не хватает);
+ *   wait — нет данных, совета нет (reason — чего не хватает): котировок, цен
+ *          опционов, ставки, оценки «нужно» для выбранных сроков;
  *   hold — держать USDT: none — ничего не окупается, small — лучшая добавляет
- *          меньше EDGE_MIN;
- *   take — преимущество EDGE_MIN и больше: оферта best и сумма best.sum.
+ *          меньше EDGE_MIN, unsure — больше, но меньше собственной погрешности;
+ *   take — оферта best и сумма best.sum.
+ * weakRate — вместо T-bill работает депозит Bybit: он ниже настоящей ставки, и
+ * «взять» по нему не советуется. «Держать» остаётся: с настоящей ставкой оферты
+ * выглядят только хуже.
+ * near — ближайшие к окупаемости среди подходящих по шансу и сумме.
  */
-export function decide(rows, { maxP = 1, missing = '' } = {}) {
-  const live = rows.filter((r) => !(r.quoteStale || r.optionsStale || r.noRate));
-  if (missing || !live.length) return { state: 'wait', reason: missing || 'котировки устарели', best: null, list: [], live: 0, pays: 0, usable: 0 };
-  const pays = live.filter((r) => r.pay?.edge > 0 && !r.belowAlt && !r.laddered);
-  const list = pays.filter((r) => !adviceBlock(r, maxP)).sort((a, b) => b.pay.edge - a.pay.edge);
-  const best = list[0] ?? null;
+export function decide(rows, { maxP = 1, missing = '', weakRate = false } = {}) {
+  const live = rows.filter((r) => !isStale(r));
+  const wait = (reason, more = {}) => ({ state: 'wait', kind: 'wait', reason, best: null, list: [], near: [], live: live.length, counted: 0, pays: 0, usable: 0, ...more });
+  if (missing || !live.length) return wait(missing || 'котировки устарели');
+  // «Не окупается» можно сказать только о посчитанных офертах.
+  const counted = live.filter((r) => r.pay?.edge != null);
+  if (!counted.length) return wait(live.every((r) => r.pay?.why === 'срок') ? 'мало истории для этих сроков' : 'нет оценки для этих оферт');
+  const fair = counted.filter((r) => !r.laddered);
+  const pays = fair.filter((r) => r.pay.edge > 0 && !r.belowAlt);
+  const list = dropTwins(pays.filter((r) => !adviceBlock(r, maxP))).sort((a, b) => b.pay.edge - a.pay.edge);
+  const take = list.find((r) => worthTaking(r.pay)) ?? null;
+  if (take && weakRate) return wait('неизвестна ставка T-bill', { weak: take, counted: counted.length });
+  const best = take ?? list[0] ?? null;
+  const near = dropTwins(fair.filter((r) => r.pConv <= maxP && r.fits !== false)).sort((a, b) => b.pay.edge - a.pay.edge);
   return {
-    state: best && best.pay.edge >= EDGE_MIN ? 'take' : 'hold',
-    kind: best ? (best.pay.edge >= EDGE_MIN ? 'take' : 'small') : 'none',
+    state: take ? 'take' : 'hold',
+    kind: take ? 'take' : !best ? 'none' : best.pay.edge >= EDGE_MIN ? 'unsure' : 'small',
     reason: '',
     best,
     list,
+    near,
     live: live.length,
+    counted: counted.length,
     pays: pays.length,
     // Окупающиеся, которые отсёк шанс и отсёк лимит, — чтобы это назвать.
     overP: pays.filter((r) => !(r.pConv <= maxP)).length,
     overCap: pays.filter((r) => r.pConv <= maxP && r.fits === false).length,
     usable: list.length,
+    // Живые сроки, для которых истории мало: «на всех сроках» — не про них.
+    long: live.some((r) => r.pay?.why === 'срок'),
   };
+}
+
+/**
+ * Сколько раз в год повторяется оферта. Короткие выходят раз в свой цикл (8 часов —
+ * раз в сутки, 1 день — раз в двое); у календарных следующая покупается сразу
+ * после расчёта, и цикл — срок самой блокировки.
+ */
+export function dealsPerYear(timing) {
+  return YEAR_DAYS / Math.max(timing.cycleDays ?? 0, timing.lockDays);
 }
 
 /**
@@ -191,7 +245,7 @@ function closer(a, b) {
 export function payScale(rows, { maxP = 1 } = {}) {
   const by = new Map();
   for (const r of rows) {
-    if (r.quoteStale || r.optionsStale || r.noRate) continue;
+    if (isStale(r)) continue;
     let g = by.get(r.duration);
     if (!g) by.set(r.duration, (g = { duration: r.duration, days: r.timing.yieldDays, tau: r.timing.tauDays, row: null, long: r.timing.tauDays > NEED_MAX_DAYS }));
     if (r.laddered || r.pay?.edge == null || !(r.pConv <= maxP)) continue;

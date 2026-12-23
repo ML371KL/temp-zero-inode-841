@@ -28,6 +28,18 @@ export function fmtSigned(x, digits = 2) {
   return `${x > 0 && /[1-9]/.test(s) ? '+' : ''}${s}${NB}%`;
 }
 
+/** Порог шанса: «15 %», но «0,5 %» — половина пункта не должна печататься целым. */
+export const fmtLimit = (p) => fmtPct(p, Math.abs(p * 100 - Math.round(p * 100)) > 1e-9 ? 1 : 0);
+
+/**
+ * Преимущество в год. Правило «взять» — от floor и выше, поэтому число чуть ниже
+ * него округляется вниз: «+3,0 %» рядом с «Держать USDT» спорило бы с решением.
+ */
+export function fmtEdge(x, floor = 0.03) {
+  if (bad(x)) return '—';
+  return fmtSigned(x < floor && Math.round(x * 1000) >= Math.round(floor * 1000) ? floor - 0.001 : x, 1);
+}
+
 export function fmtUsd(x, digits = 0) {
   return bad(x) ? '—' : num(x, digits);
 }

@@ -268,6 +268,17 @@ export function hasExactExpiry(surface, settleMs, toleranceMs = 2 * 3600_000) {
   return surface.expiries.some((e) => Math.abs(e.expiry - settleMs) <= toleranceMs);
 }
 
+/**
+ * Есть ли у даты расчёта цены опционов вокруг неё. За последней котируемой датой
+ * волатильность пришлось бы тянуть с неё же: так две ближние даты «оценивали» 92 дня.
+ * Перед первой датой допустимы сутки: ближайшие опционы — на ближайшие 08:00 UTC.
+ */
+export function hasQuotes(surface, settleMs) {
+  const ex = surface?.expiries;
+  if (!ex?.length) return false;
+  return settleMs <= ex[ex.length - 1].expiry + 2 * 3600_000 && settleMs >= ex[0].expiry - MS_DAY;
+}
+
 // ────────────────────────────────────── срочная структура волатильности
 
 /**

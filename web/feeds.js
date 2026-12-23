@@ -3,17 +3,35 @@
 
 export const REST = 'https://api.bybit.com';
 export { rateForHorizon } from './rates.js';
+import { timedFetch } from './rates.js';
 const WS_EARN = 'wss://stream.bybit.com/v5/public/fp';
 const WS_SPOT = 'wss://stream.bybit.com/v5/public/spot';
+
+/**
+ * Часы биржи. Котировка живёт меньше минуты, и на компьютере, чьи часы спешат на
+ * полторы, все они выглядели бы истёкшими. Bybit ставит в ответ своё время; поправка
+ * берётся из него, когда расхождение больше двух секунд и ответ пришёл быстро.
+ */
+export const clock = {
+  skew: 0,
+  now: () => Date.now() + clock.skew,
+  hear(serverMs, sentAt, gotAt = Date.now()) {
+    if (!(serverMs > 0) || gotAt - sentAt > 3_000) return;
+    const skew = serverMs - (sentAt + gotAt) / 2;
+    if (Math.abs(skew - clock.skew) > 2_000) clock.skew = Math.abs(skew) > 2_000 ? skew : 0;
+  },
+};
 
 async function get(path, params = {}) {
   const url = new URL(path, REST);
   for (const [k, v] of Object.entries(params)) {
     if (v != null) url.searchParams.set(k, String(v));
   }
-  const res = await fetch(url, { headers: { accept: 'application/json' } });
+  const sentAt = Date.now();
+  const res = await timedFetch(url, { headers: { accept: 'application/json' } });
   if (!res.ok) throw new Error(`HTTP ${res.status} ${path}`);
   const body = await res.json();
+  clock.hear(Number(body.time), sentAt);
   if (body.retCode !== 0) throw new Error(`Bybit ${body.retCode}: ${body.retMsg || ''} (${path})`);
   return body.result;
 }
@@ -101,7 +119,7 @@ export async function fetchKlines(interval, pages = 1) {
  */
 export async function fetchAprStats(repo = 'ML371KL/temp-zero-inode-841', branch = 'data') {
   try {
-    const res = await fetch(`https://raw.githubusercontent.com/${repo}/${branch}/apr-stats.json`, {
+    const res = await timedFetch(`https://raw.githubusercontent.com/${repo}/${branch}/apr-stats.json`, {
       cache: 'no-cache',
     });
     if (!res.ok) return null;

@@ -16,6 +16,17 @@ export const CURVE_WARN_DAYS = 7;
 export const TREASURY_URL = 'https://raw.githubusercontent.com/ML371KL/temp-zero-inode-841/data/treasury.json';
 const SOFR_URL = 'https://markets.newyorkfed.org/api/rates/secured/sofr/last/1.json';
 
+/** Предел ожидания любого запроса: зависший источник — то же, что не ответивший. */
+export const FETCH_TIMEOUT_MS = 10_000;
+
+/** fetch с пределом ожидания; предел действует и на чтение ответа. */
+export function timedFetch(url, options = {}, ms = FETCH_TIMEOUT_MS) {
+  if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) return fetch(url, { ...options, signal: AbortSignal.timeout(ms) });
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(), ms);
+  return fetch(url, { ...options, signal: stop.signal });
+}
+
 const TENOR_DAYS = { '1 Mo': 30, '2 Mo': 60, '3 Mo': 91, '4 Mo': 121, '6 Mo': 182, '1 Yr': 365, '2 Yr': 730 };
 
 function splitCsvLine(line) {
@@ -84,7 +95,7 @@ export function rateForHorizon(curve, horizonDays) {
 }
 
 export async function fetchTreasuryFile() {
-  const res = await fetch(TREASURY_URL, { cache: 'no-cache' });
+  const res = await timedFetch(TREASURY_URL, { cache: 'no-cache' });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const c = await res.json();
   if (!validCurve(c)) throw new Error('файл без ставок');
@@ -96,7 +107,7 @@ export async function fetchTreasuryFile() {
  * 360 дней, у T-bill год 365: приводится к нему.
  */
 export async function fetchSofr() {
-  const res = await fetch(SOFR_URL, { cache: 'no-cache' });
+  const res = await timedFetch(SOFR_URL, { cache: 'no-cache' });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const r = (await res.json())?.refRates?.[0];
   const v = Number(r?.percentRate);
@@ -105,14 +116,37 @@ export async function fetchSofr() {
 }
 
 /**
+ * Один заход за ставкой. Файл старше CURVE_MAX_DAYS — то же, что сбой: загружаются
+ * запасные источники, а следующий заход — через минуты, а не через часы. Прежде SOFR
+ * спрашивали, только если файл не открылся, и протухший файл приводил сразу к депозиту
+ * Bybit — в 2,7 раза ниже настоящей ставки.
+ *
+ * load — { file, sofr, deposit }: функции загрузки; now — время; attempt — номер
+ * неудачи подряд. Возвращает { file?, sofr?, deposit?, ok, retryMs }: только то, что
+ * загрузилось.
+ */
+export async function refreshRate({ load, now, attempt = 0, needDeposit = true }) {
+  const file = await load.file().catch(() => null);
+  if (file && curveAge(file, now()) <= CURVE_MAX_DAYS) return { file, ok: true, retryMs: 6 * 3600_000 };
+  const out = { ok: false, retryMs: Math.min(600_000, 60_000 * 2 ** attempt) };
+  if (file) out.file = file;
+  const [sofr, deposit] = await Promise.all([load.sofr().catch(() => null), needDeposit ? load.deposit().catch(() => null) : null]);
+  if (sofr) out.sofr = sofr;
+  if (deposit != null) out.deposit = deposit;
+  return out;
+}
+
+/**
  * Рабочая ставка по очереди источников.
  *   typed  — введённая владельцем (старше всех), доля;
  *   file   — кривая из ветки data; cached — последняя удачная из этого браузера;
- *   sofr   — { date, rate }; deposit — гибкий депозит Bybit.
+ *   sofr   — { date, rate }; deposit — гибкий депозит Bybit;
+ *   pending — первый заход ещё не кончился: сохранённая ставка берётся без упрёка
+ *            источнику, а до депозита очередь не доходит.
  * Возвращает { rate, source, label, days, date, warn } или null: ставка неизвестна.
  * warn — слова рядом с числом: работает запас или данные старше недели.
  */
-export function pickRate({ typed = null, file = null, cached = null, sofr = null, deposit = null, horizonDays, now }) {
+export function pickRate({ typed = null, file = null, cached = null, sofr = null, deposit = null, horizonDays, now, pending = false }) {
   if (Number.isFinite(typed) && typed >= 0) return { rate: typed, source: 'typed', label: 'задана вами', warn: '' };
   const curve = [
     [file, 'file'],
@@ -122,11 +156,12 @@ export function pickRate({ typed = null, file = null, cached = null, sofr = null
     const [c, source] = curve;
     const t = rateForHorizon(c, horizonDays);
     const age = Math.floor(curveAge(c, now));
-    const warn = age > CURVE_WARN_DAYS ? `данные от ${ruDate(c.date)}, ${age} дн. назад` : source === 'cached' ? `сохранённое значение от ${ruDate(c.date)}: источник не отвечает` : '';
+    const warn = age > CURVE_WARN_DAYS ? `данные от ${ruDate(c.date)}, ${age} дн. назад` : source === 'cached' && !pending ? `сохранённое значение от ${ruDate(c.date)}: источник не отвечает` : '';
     return { rate: t.rate, source, label: `T-bill на ${tenorName(t.days)}`, days: t.days, date: c.date, warn };
   }
-  if (sofr?.rate > 0) return { rate: sofr.rate, source: 'sofr', label: 'SOFR вместо T-bill', date: sofr.date, warn: 'запасной источник: ставка T-bill не загрузилась' };
-  if (deposit > 0) return { rate: deposit, source: 'deposit', label: 'депозит Bybit вместо T-bill', warn: 'ниже настоящей: ставка T-bill не загрузилась' };
+  const old = sofr?.date ? (now - Date.parse(`${sofr.date}T00:00:00Z`)) / DAY > CURVE_MAX_DAYS : false;
+  if (sofr?.rate > 0 && !old) return { rate: sofr.rate, source: 'sofr', label: 'SOFR вместо T-bill', date: sofr.date, warn: 'запасной источник: ставка T-bill не загрузилась' };
+  if (deposit > 0 && !pending) return { rate: deposit, source: 'deposit', label: 'депозит Bybit вместо T-bill', warn: 'ниже настоящей: ставка T-bill не загрузилась' };
   return null;
 }
 

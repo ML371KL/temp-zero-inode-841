@@ -38,9 +38,9 @@ import {
   STRESS_LEVEL,
   YEAR_DAYS,
 } from './quant.js';
-import { volAt, volSlopeAt, forwardAt, hasExactExpiry, forwardVol, totalVariance, surfaceAt } from './surface.js';
+import { volAt, volSlopeAt, forwardAt, hasExactExpiry, hasQuotes, forwardVol, totalVariance, surfaceAt } from './surface.js';
 import { smileTail, stressFromTail, tabulateSmiles, smileQuantiles } from './smile.js';
-import { payFor, sizeFor, touchProbability, versusLimit, NOTIONAL_BTC, NOTIONAL_USDT } from './pay.js';
+import { payFor, sizeFor, isStale, MIN_STRATEGY_SPANS, NOTIONAL_BTC, NOTIONAL_USDT } from './pay.js';
 
 /**
  * Снимок опционов старше этого — такие же протухшие данные, как истёкшая
@@ -60,14 +60,7 @@ export function belowAltRate(r, riskFree) {
   return Boolean(r?.belowRiskFree) || (Number.isFinite(riskFree) && Number.isFinite(r?.aprEff) && r.aprEff < riskFree);
 }
 
-/**
- * Строка непригодна для рекомендаций: истекла её котировка, устарел снимок
- * опционов, на котором она посчитана, или неизвестна альтернативная ставка —
- * сравнивать не с чем. Одна проверка на все места отбора.
- */
-export function isStale(r) {
-  return Boolean(r?.quoteStale || r?.optionsStale || r?.noRate);
-}
+export { isStale } from './pay.js';
 
 /**
  * Строка не идёт в советы: она непригодна или в неё не помещается введённая
@@ -215,7 +208,9 @@ export class History {
    * её дрейф и размах относятся к прожитому режиму, а не к сегодняшнему, поэтому
    * два параметра задаются явно:
    *
-   *   cagr    — рост центральной линии: средний логарифм цены на каждую дату;
+   *   cagr    — рост центральной линии: средний логарифм цены на каждую дату.
+   *             null — без прогноза: с ценами опционов средняя цена на каждую
+   *             дату равна форварду, распределение целиком рыночное;
    *   surface — цены опционов: распределение цены на каждую дату, вся улыбка
    *             (spot и now — цена и момент, от которых оно считается).
    *   curve   — запасной вход без улыбки: только ATM-дисперсия по срокам.
@@ -318,12 +313,12 @@ export class History {
    *
    * С ценами опционов. На каждую дату расчёта (08:00 UTC, и конец горизонта)
    * распределение цены берётся из всей улыбки: значения — его квантили, а какая
-   * траектория какой квантиль получит, решает порядок из истории. Потом все
-   * логарифмы даты сдвигаются так, чтобы их среднее равнялось ln(1 + рост)·t.
-   * Поэтому у оферты с одним расчётом внутри горизонта «закончить в BTC» — это
-   * та же вероятность, что «P рын.», с поправкой только на рост. Прежде разброс
-   * равнялся лишь волатильности «на деньгах», и шанс глубокого падения выходил
-   * вдвое ниже рыночного.
+   * траектория какой квантиль получит, решает порядок из истории. Рост не задан —
+   * средняя цена даты равна форварду, и у оферты с одним расчётом внутри
+   * горизонта «закончить в BTC» — это та же вероятность, что «P рын.». Рост
+   * задан — все логарифмы даты сдвигаются так, чтобы их среднее равнялось
+   * ln(1 + рост)·t. «Рост вровень с T-bill» прогнозом быть не перестаёт: при
+   * волатильности 76% центральная линия +4,5% — это средняя цена +33% в год.
    *
    * Без улыбки, но с кривой ATM — прежняя подгонка по дням: приращение каждого
    * дня умножается на λ_j так, чтобы разброс накопленного логарифма равнялся
@@ -375,6 +370,8 @@ export class History {
       base.scenarioVol = sc.curve ? forwardVol(sc.curve, 0, horizonDays / YEAR_DAYS) : info.histVol;
     }
     base.hold = holdStats(base);
+    // Рост центральной линии, который вышел: заданный или, без прогноза, рыночный.
+    base.growth = Math.exp(base.meanLog[base.bars] / (horizonDays / YEAR_DAYS)) - 1;
     return base;
   }
 
@@ -398,21 +395,30 @@ export class History {
     const ratio = new Float64Array(paths * width);
     for (let p = 0; p < paths; p++) ratio[p * width] = 1;
     const surf = surfaceAt(surface, at);
+    const meanLog = new Float64Array(width);
+    const meanGross = new Float64Array(width).fill(1);
+    const touch = touchTracker(paths);
     for (let j = 1; j <= bars; j++) {
       const T = times[j] / YEAR_DAYS;
       const q = smileQuantiles(tables, surf, spot, T, paths);
       if (!q) return null;
-      let shift = 0;
-      if (cagr != null) {
-        let m = 0;
-        for (let k = 0; k < paths; k++) m += q[k];
-        shift = Math.log(1 + cagr) * T - m / paths;
-      }
+      let m = 0;
+      for (let k = 0; k < paths; k++) m += q[k];
+      m /= paths;
+      let gross = 0;
+      for (let k = 0; k < paths; k++) gross += Math.exp(q[k]);
+      gross /= paths;
+      // Без прогноза средняя цена — точно форвард: сетка квантилей обрезает хвосты
+      // и сама по себе недобирает 0,1% на 90 днях.
+      const shift = cagr != null ? Math.log(1 + cagr) * T - m : Math.log(forwardAt(surf, spot, T) / spot / gross);
+      meanLog[j] = m + shift;
+      meanGross[j] = gross * Math.exp(shift);
       for (let k = 0; k < paths; k++) q[k] = Math.exp(q[k] + shift);
       for (let p = 0; p < paths; p++) ratio[p * width + j] = q[rank[p * width + j]];
+      touch.step(ratio, width, j);
       yield;
     }
-    return { ratio, width, paths, bars, times: Float64Array.from(times), smile: true };
+    return { ratio, width, paths, bars, times: Float64Array.from(times), smile: true, meanLog, meanGross, touchUp: touch.sorted() };
   }
 
   varPaths(best, { closes, lr, mean, barYears, curve, cagr }) {
@@ -481,11 +487,21 @@ export class History {
       resid = hb * drift - acc / paths;
     }
     const ratio = new Float64Array(paths * width);
+    const meanLog = new Float64Array(width);
+    const meanGross = new Float64Array(width);
+    meanGross[0] = 1;
     for (let p = 0; p < paths; p++) {
       ratio[p * width] = 1;
-      for (let j = 1; j <= hb; j++) ratio[p * width + j] = Math.exp(logs[p * width + j] + (resid * j) / hb);
+      for (let j = 1; j <= hb; j++) {
+        const x = logs[p * width + j] + (resid * j) / hb;
+        meanLog[j] += x / paths;
+        ratio[p * width + j] = Math.exp(x);
+        meanGross[j] += ratio[p * width + j] / paths;
+      }
     }
-    return { ratio, width, paths, bars: hb };
+    const touch = touchTracker(paths);
+    for (let j = 1; j <= hb; j++) touch.step(ratio, width, j);
+    return { ratio, width, paths, bars: hb, meanLog, meanGross, touchUp: touch.sorted() };
   }
 
   pathSeries(firstDays, cycleDays, horizonDays) {
@@ -680,6 +696,35 @@ export class History {
     }
     return hit;
   }
+}
+
+/**
+ * Наибольшая цена каждой траектории с учётом движения внутри суток. Траектория
+ * известна в суточных точках, а лимитный ордер срабатывает в любой момент;
+ * непрерывный максимум выше суточного в среднем на 0,5826 отклонения шага
+ * (Бродье — Глассерман — Коу, 1997). Отклонение — по движениям самих траекторий.
+ */
+const DISCRETE_TOUCH = 0.5826;
+function touchTracker(paths) {
+  const max = new Float64Array(paths);
+  return {
+    step(ratio, width, j) {
+      let m = 0;
+      let q = 0;
+      for (let p = 0; p < paths; p++) {
+        const x = Math.log(ratio[p * width + j] / ratio[p * width + j - 1]);
+        m += x;
+        q += x * x;
+      }
+      m /= paths;
+      const up = Math.exp(DISCRETE_TOUCH * Math.sqrt(Math.max(0, q / paths - m * m)));
+      for (let p = 0; p < paths; p++) {
+        const v = ratio[p * width + j] * up;
+        if (v > max[p]) max[p] = v;
+      }
+    },
+    sorted: () => max.sort(),
+  };
 }
 
 /** Простое удержание BTC на тех же траекториях: среднее, медиана, геометрическое. */
@@ -1177,19 +1222,21 @@ export function laddersFrom(rows, spot, market = null) {
     const m = Float64Array.from(list, (r) => r.strike / spot);
     const apy = Float64Array.from(list, (r) => r.apy);
     const memo = new Map();
-    const cycleGain = (cycleDays, accrualDays) => {
+    const cycle = (cycleDays, accrualDays) => {
       const id = `${cycleDays.toFixed(4)}|${accrualDays.toFixed(4)}`;
-      let gain = memo.get(id);
-      if (!gain) memo.set(id, (gain = repriced({ list, m, apy, buy, spot, market, cycleDays, accrualDays })));
-      return gain;
+      let hit = memo.get(id);
+      if (!hit) memo.set(id, (hit = repriced({ list, m, apy, buy, spot, market, cycleDays, accrualDays })));
+      return hit;
     };
-    out.set(key, { m, apy, buy, cycleGain });
+    out.set(key, { m, apy, buy, cycleGain: (c, a) => cycle(c, a).gain, cycleUnder: (c, a) => cycle(c, a).under });
   }
   return out;
 }
 
 function repriced({ list, m, apy, buy, spot, market, cycleDays, accrualDays }) {
   const gain = new Float64Array(m.length);
+  // Sell High: сколько за цикл не доплачено против цены колла, в долях цены начала цикла.
+  const under = buy ? null : new Float64Array(m.length);
   const T = cycleDays / YEAR_DAYS;
   const surface = market?.surface;
   const f = surface ? forwardAt(surface, spot, T) / spot : 1;
@@ -1201,13 +1248,15 @@ function repriced({ list, m, apy, buy, spot, market, cycleDays, accrualDays }) {
   for (let j = 0; j < m.length; j++) {
     const r = list[j];
     gain[j] = (apy[j] * accrualDays) / YEAR_DAYS;
-    if (!(atm > 0) || !(r.offerVol > 0) || !(r.sigmaAtm > 0)) continue;
-    const s = r.offerVol * (atm / r.sigmaAtm);
-    const price = buy ? black76Put(f, m[j], s, Teff) / m[j] : black76Call(f, m[j], s, Teff) / f;
-    const den = df - price;
-    if (den > 0) gain[j] = 1 / den - 1;
+    if (atm > 0 && r.sigmaAtm > 0 && r.offerVol > 0) {
+      const s = r.offerVol * (atm / r.sigmaAtm);
+      const price = buy ? black76Put(f, m[j], s, Teff) / m[j] : black76Call(f, m[j], s, Teff) / f;
+      const den = df - price;
+      if (den > 0) gain[j] = 1 / den - 1;
+    }
+    if (under) under[j] = atm > 0 && r.sigmaAtm > 0 && r.sigma > 0 ? (1 + gain[j]) * (f - black76Call(f, m[j], r.sigma * (atm / r.sigmaAtm), Teff)) - f : NaN;
   }
-  return gain;
+  return { gain, under };
 }
 
 /**
@@ -1257,6 +1306,12 @@ export function ladderRate(L, m) {
  *   конца горизонта. Без конвертации — капитал плюс процент по остатку горизонта.
  * Sell High: выход на сеттлменте k, если S_k ≥ K; выручка лежит под
  *   альтернативную ставку до конца горизонта. Без выхода — монеты по цене конца.
+ *   Итог к удержанию BTC (vsHold) — сумма недоплат: на каждом цикле с подпиской
+ *   монета меняется на (1 + i)·min(S, K), а рынок опционов ценит это в
+ *   (1 + i)·(F − колл), и до F не хватает столько-то. Траектории решают, сколько
+ *   циклов будет и при какой цене. Прямая разница «выручка минус монета в конце»
+ *   по траекториям несла случай: независимых отрезков истории десяток-другой, и
+ *   оферта с половиной справедливой платы выходила «лучше удержания».
  *   Величины Sell High считаются без себестоимости (w = стоимость в USDT), она
  *   входит делением: так один прогон годится для любой введённой цены покупки.
  */
@@ -1273,7 +1328,7 @@ export function runOffer({ row, base, sched, ladder, spot, horizonDays, riskFree
  * матрица на горизонте 365 занимает ~4.6 МБ, и прежний порядок «строка снаружи»
  * прогонял её через память шестьсот девяносто раз за кадр.
  */
-export function runProduct({ rows, base, sched, ladder, spot, horizonDays, riskFree = 0, tilt = 0, keepValues = false }) {
+export function runProduct({ rows, base, sched, ladder, spot, horizonDays, riskFree = 0, growth = null, keepValues = false }) {
   const n = sched?.n ?? 0;
   const R = rows.length;
   const out = new Array(R).fill(null);
@@ -1299,6 +1354,10 @@ export function runProduct({ rows, base, sched, ladder, spot, horizonDays, riskF
   const afterExit = new Float64Array(n);
   for (let k = 0; k < n; k++) afterExit[k] = 1 + (riskFree * Math.max(0, horizonDays - days[k])) / YEAR_DAYS;
 
+  // Во сколько раз в среднем вырастет монета от сеттлмента k до конца горизонта.
+  const toEnd = new Float64Array(n);
+  for (let k = 0; k < n; k++) toEnd[k] = base.meanGross ? base.meanGross[bars] / base.meanGross[bar[k]] : 1;
+
   // Лестница в координатах цены прошлого сеттлмента x = S/S₀: удаление
   // m = K/S = target/x, поэтому границы m_j переходят в xs_j = target/m_j
   // (по убыванию). Две проверки отсекают «за краем» и «ближе края», и только
@@ -1310,7 +1369,9 @@ export function runProduct({ rows, base, sched, ladder, spot, horizonDays, riskF
   // у месячных и квартальных серий циклы разной длины.
   const gains = new Array(n);
   const slopes = new Array(n);
+  const unders = new Array(n);
   for (let k = 1; k < n && nl; k++) {
+    unders[k] = ladder.cycleUnder?.(sched.cycle[k], sched.accrual[k]) ?? null;
     const la = ladder.cycleGain ? ladder.cycleGain(sched.cycle[k], sched.accrual[k]) : ladder.apy.map((a) => a * accr[k]);
     if (k > 1 && gains[k - 1] === la) slopes[k] = slopes[k - 1];
     else {
@@ -1320,12 +1381,11 @@ export function runProduct({ rows, base, sched, ladder, spot, horizonDays, riskF
     }
     gains[k] = la;
   }
-  // Другой рост BTC — тот же набор траекторий, наклонённый на e^{tilt·t}.
+  // Другой рост BTC — тот же набор траекторий, сдвинутый на каждую дату.
   const lean = new Float64Array(n + 1).fill(1);
-  if (tilt) {
-    const dayOf = (b) => (base.times ? base.times[b] : b * barDays);
-    for (let k = 0; k < n; k++) lean[k] = Math.exp((tilt * dayOf(bar[k])) / YEAR_DAYS);
-    lean[n] = Math.exp((tilt * dayOf(bars)) / YEAR_DAYS);
+  if (growth != null) {
+    for (let k = 0; k < n; k++) lean[k] = growthLean(base, growth, bar[k]);
+    lean[n] = growthLean(base, growth, bars);
   }
   const spec = rows.map((row) => {
     const ok = row.strike > 0 && Number.isFinite(row.apy);
@@ -1349,6 +1409,9 @@ export function runProduct({ rows, base, sched, ladder, spot, horizonDays, riskF
       hits: 0,
       acc: 0,
       accExitG: 0,
+      // Недоплата первой сделки — по цене её собственного опциона.
+      under0: ((1 + row.apy * accr[0]) * (row.forward - row.optionPrice) - row.forward) / spot,
+      accHold: 0,
       accDays: 0,
     };
   });
@@ -1435,6 +1498,7 @@ export function runProduct({ rows, base, sched, ladder, spot, horizonDays, riskF
         }
       } else {
         if (x >= target) hit = 0;
+        c.accHold += c.under0 * toEnd[0];
         for (let k = 1; hit < 0 && k < n; k++) {
           if (x < xLast) {
             // До конца горизонта цена ниже дальнего края: продаж больше нет.
@@ -1449,6 +1513,8 @@ export function runProduct({ rows, base, sched, ladder, spot, horizonDays, riskF
           }
           const la = gains[k];
           let gain = la[near];
+          const un = unders[k];
+          let und = un ? un[near] : NaN;
           if (x < xFirst) {
             let lo = 0;
             let hi = nl - 1;
@@ -1457,8 +1523,11 @@ export function runProduct({ rows, base, sched, ladder, spot, horizonDays, riskF
               if (xs[mid] >= x) lo = mid;
               else hi = mid;
             }
-            gain = la[lo] + (target / x - lm[lo]) * slopes[k][lo];
+            const w = target / x - lm[lo];
+            gain = la[lo] + w * slopes[k][lo];
+            und = un ? un[lo] + (w / (lm[lo + 1] - lm[lo])) * (un[lo + 1] - un[lo]) : NaN;
           }
+          c.accHold += g * x * und * toEnd[k];
           g *= 1 + gain;
           x = xk[k];
           if (x >= target) hit = k;
@@ -1470,6 +1539,8 @@ export function runProduct({ rows, base, sched, ladder, spot, horizonDays, riskF
       } else if (hit >= 0) {
         v = g * c.strike * afterExit[hit];
         c.accExitG += g;
+        // После продажи доллары растут под T-bill, монета — вместе с форвардом.
+        c.accHold += (v * (1 - toEnd[hit] / afterExit[hit])) / spot;
         c.accDays += days[hit];
       } else {
         v = g * term * spot;
@@ -1510,24 +1581,21 @@ export function runProduct({ rows, base, sched, ladder, spot, horizonDays, riskF
           // Средний множитель монет к моменту выхода — по траекториям, где выход был.
           exitGrossMean: c.hits ? c.accExitG / c.hits : null,
           wMean: c.acc / paths,
+          // Итог против «держать BTC», в долях сегодняшней цены; без цен опционов — null.
+          vsHold: nl && Number.isFinite(c.accHold) ? c.accHold / paths : null,
           wMedian: median(own, scratch),
         };
   }
   return out;
 }
 
-/** Отклонение логарифма конечной стоимости по траекториям. */
-function sdLog(values) {
-  let m = 0;
-  let q = 0;
-  const n = values.length;
-  for (let j = 0; j < n; j++) {
-    const x = Math.log(values[j] > 1e-12 ? values[j] : 1e-12);
-    m += x;
-    q += x * x;
-  }
-  m /= n;
-  return Math.sqrt(Math.max(0, q / n - m * m));
+/**
+ * Во сколько раз цены контрольной даты bar выше при центральной линии growth —
+ * так же, как если бы этот рост ввели в поле: средний логарифм даты ln(1 + g)·t.
+ */
+function growthLean(base, growth, bar) {
+  const days = base.times ? base.times[bar] : bar * base.barDays;
+  return Math.exp((Math.log(1 + growth) * days) / YEAR_DAYS - base.meanLog[bar]);
 }
 
 /**
@@ -1647,6 +1715,8 @@ export function buildRows({
       // Альтернативная ставка неизвестна — сравнивать не с чем: совета нет.
       row.noRate = riskFree == null;
       row.optionsStale = optionsStale;
+      // Дата расчёта вне котируемых опционами: волатильность была бы выдумкой.
+      row.noQuotes = !hasQuotes(surf, timing.settle);
       row.pConv = pickProbability(row, measure);
       row.depth = pickDepth(row, measure);
       row.expNet = pickExpNet(row, measure);
@@ -1720,11 +1790,14 @@ export function markLadderInversions(rows) {
 }
 
 /**
- * Ярлык оферты с лучшим преимуществом «платят − нужно». Когда отрицательно даже
- * лучшее, это не выгода, а самая малая недоплата.
+ * Ярлык оферты с лучшим преимуществом «платят − нужно» среди cards. «Ближе всех к
+ * окупаемости» — утверждение обо всём рынке: оно верно, только если не окупается
+ * ничего и ни одна пригодная оферта из all не ближе. Иначе ярлыка нет.
  */
-export function payTag(edge) {
-  return edge > 0 ? 'наибольшее преимущество' : 'ближе всех к окупаемости';
+export function payTag(top, cards, all) {
+  if (top.pay.edge > 0) return 'наибольшее преимущество';
+  const rest = all.filter((r) => !isStale(r) && !r.laddered && Number.isFinite(r.pay?.edge));
+  return rest.every((r) => r.pay.edge <= top.pay.edge) ? 'ближе всех к окупаемости' : null;
 }
 
 /** Строка с наибольшим преимуществом; без оценки «нужно» строка не участвует. */
@@ -1774,7 +1847,7 @@ export function pickBest({ rows, maxP, limit = 6 }) {
     'максимум доходности',
   );
   const top = bestPaid(list);
-  if (top) take(top, payTag(top.pay.edge));
+  if (top) take(top, payTag(top, list, rows));
   // Равномерный срез по фронту от осторожного к доходному; уже взятые точки
   // пропускаем, поэтому срез не вырождается в дубликаты.
   const need = limit - out.length;
@@ -1797,7 +1870,7 @@ export function pickBest({ rows, maxP, limit = 6 }) {
  * может отвечать на два вопроса — тогда карточка одна, а ярлыки склеиваются.
  * Берутся только строки фронта: строки дешевле USDT на него не попадают.
  */
-export function pickStrategyCards(frontRows, limit = 6) {
+export function pickStrategyCards(frontRows, limit = 6, all = frontRows) {
   const byRisk = [...frontRows].sort((a, b) => a.stratRisk - b.stratRisk);
   for (const r of byRisk) r.bestTag = null;
   const picks = [];
@@ -1818,7 +1891,7 @@ export function pickStrategyCards(frontRows, limit = 6) {
     'максимум стоимости',
   );
   const top = bestPaid(byRisk);
-  if (top) take(top, payTag(top.pay.edge));
+  if (top) take(top, payTag(top, byRisk, all));
   for (let k = 0; picks.length < limit && k < byRisk.length; k++) {
     take(byRisk[Math.round((k * (byRisk.length - 1)) / (limit - 1))], null);
   }
@@ -1834,24 +1907,62 @@ function hasHorizonLayer(rows) {
 }
 
 /**
+ * Что даёт Sell High за горизонт независимо от цены покупки: шанс продать, сколько
+ * ждать, итог против «просто держать BTC» и шанс лимитной продажи на той же цене.
+ * Всё — на одних траекториях. Одна функция на обе таблицы задачи «Продать»: до ввода
+ * цены покупки и после под подписью «к держать BTC» стоит одна и та же величина.
+ *
+ * Траекторий нет (история не загрузилась) — чисел нет, horizonInfo пуст: не считали.
+ * Расчёт позже горизонта — чисел нет, horizonInfo.cycles = 0.
+ */
+export function sellHorizon({ base, spot, horizonDays, qty = 0 }) {
+  const hold = base?.hold ?? null;
+  const touch = horizonTouch(base, spot);
+  const none = { settles: false, pExitHorizon: null, horizonInfo: null, expExitDays: null, vsHold: null, vsHoldMoney: null, vsHoldMedian: null, pTouchHorizon: null };
+  return (r) => {
+    if (!base || !hold || !(horizonDays > 0)) return none;
+    const path = r.path;
+    // До первого сеттлмента дальше, чем весь горизонт: оферта не рассчитается ни разу.
+    if (!path) return { ...none, horizonInfo: { cycles: 0, n: 0, independent: 0, series: null }, pTouchHorizon: touch(r.strike) };
+    // Итог против «просто держать BTC» — в долях СЕГОДНЯШНЕЙ цены. От цены
+    // покупки он не зависит: уже случившийся убыток не меняется от того, какую
+    // оферту выбрать. Средняя цена на траекториях по умолчанию равна форварду,
+    // поэтому это недоплата Bybit, а не ставка на рост (runOffer).
+    const vsHold = path.vsHold ?? path.wMean / spot - hold.gross;
+    // Деньги итога — на количество, которое реально помещается в лимит.
+    const sold = r.sum > 0 ? r.sum : qty > 0 ? qty : NOTIONAL_BTC;
+    return {
+      settles: true,
+      pExitHorizon: path.pHit,
+      horizonInfo: { cycles: path.cycles, n: path.paths, independent: path.independent, series: path.series },
+      // Ожидаемое время до выхода, ограниченное горизонтом: первый выход
+      // наступает через τ, дальше — по расписанию сеттлментов серии.
+      expExitDays: path.expExitDays,
+      vsHold,
+      vsHoldMoney: vsHold * spot * sold,
+      vsHoldMedian: path.wMedian / spot - hold.grossMedian,
+      pTouchHorizon: touch(r.strike),
+    };
+  };
+}
+
+/**
  * Подбор Sell High под конкретную позицию в BTC.
  * basis — фактическая цена, по которой BTC попал на баланс. Порог безубытка
  * ниже себестоимости на величину начисляемого процента.
  */
-export function analyzeSellHigh({ rows, basis, qty, spot, history, measure = 'max', horizonDays = 90, riskFree = 0, market = null, hold: givenHold = undefined }) {
-  // База сравнения: та же позиция, если не делать ничего. Панель передаёт её
-  // вместе с готовым траекторным слоем, скрипты берут из истории.
-  const hold = givenHold !== undefined ? givenHold : history && basis > 0 ? history.holdGross(horizonDays) : null;
-  const touch = horizonTouch(market?.surface, spot, horizonDays);
+export function analyzeSellHigh({ rows, basis, qty, spot, history, measure = 'max', horizonDays = 90, riskFree = 0, market = null, base: givenBase = undefined }) {
+  // Траектории панель передаёт вместе с готовым слоем, скрипты берут из истории.
+  const base = givenBase !== undefined ? givenBase : history && basis > 0 ? history.scenarioPaths(horizonDays) : null;
+  const hold = base?.hold ?? null;
   // Траекторный слой — один прогон на строку; если панель уже приложила его к
   // строкам с теми же входами, здесь ничего не пересчитывается.
   if (history && basis > 0) pathLayer(rows, { history, spot, horizonDays, riskFree, market });
+  const view = sellHorizon({ base, spot, horizonDays, qty });
   const out = rows.map((r) => {
     const be = breakevenStrike(basis, r.apy, r.timing.yieldDays);
     const payoutBtc = qty > 0 ? qty * (1 + r.i) : null;
     const usdtIfSold = payoutBtc != null ? payoutBtc * r.strike : null;
-    // Деньги итога — на количество, которое реально помещается в лимит.
-    const sold = r.sum > 0 ? r.sum : qty > 0 ? qty : NOTIONAL_BTC;
     const spent = qty > 0 ? qty * basis : null;
     const rec = cyclesToRecover(
       basis,
@@ -1872,62 +1983,36 @@ export function analyzeSellHigh({ rows, basis, qty, spot, history, measure = 'ma
     // продукты. Всё берётся из одного прогона по траекториям сценария
     // (runOffer): зависимость соседних циклов учтена, ставка следующих циклов —
     // по удалению страйка от цены, а циклы за краем лестницы продажи не дают.
-    let pExitHorizon = null;
-    let horizonInfo = null;
-    let expExitDays = null;
+    const own = view(r);
+    const path = own.settles ? r.path : null;
     let profitAtExit = null;
     let exitSpeed = null;
     let fullValue = null;
     let fullRate = null;
     let fullMedian = null;
     let fullMedianRate = null;
-    let vsHold = null;
-    let vsHoldMedian = null;
-    if (history && basis > 0) {
-      const path = r.path;
-      if (path) {
-        pExitHorizon = path.pHit;
-        horizonInfo = { cycles: path.cycles, n: path.paths, independent: path.independent, series: path.series };
-        // Ожидаемое время до выхода, ограниченное горизонтом: первый выход
-        // наступает через τ, дальше — по расписанию сеттлментов серии.
-        expExitDays = path.expExitDays;
-        // Если выход случился на цикле k, процент в биткоине накопился за все
-        // циклы до него. Ветка «выход не состоялся» тоже стоит денег: на руках
-        // монеты по цене конца горизонта. Себестоимость входит делением.
-        profitAtExit = path.exitGrossMean == null ? null : (path.exitGrossMean * r.strike) / basis - 1;
-        fullValue = path.wMean / basis;
-        fullMedian = path.wMedian / basis;
-        // Стоимость за горизонт приводится к году геометрически — так же, как в
-        // режиме стратегии и у баз сравнения.
-        fullRate = annualize(fullValue, horizonDays);
-        fullMedianRate = annualize(fullMedian, horizonDays);
-        // Итог против «просто держать BTC» на тех же траекториях — в долях
-        // СЕГОДНЯШНЕЙ цены. От цены покупки он не зависит: уже случившийся убыток
-        // не меняется от того, какую оферту выбрать. Прежде величина считалась от
-        // цены покупки и в годовых, и на карточках стояло −55…−58%.
-        if (hold && spot > 0) {
-          vsHold = path.wMean / spot - hold.gross;
-          vsHoldMedian = path.wMedian / spot - hold.grossMedian;
-        }
-        // Скорость безубыточного выхода: прибыль, которую выход реально
-        // приносит, взвешенная шансом его дождаться и приведённая к полному
-        // горизонту. Знаменатель именно H, а не n·цикл.
-        exitSpeed = ((profitAtExit ?? 0) * pExitHorizon * YEAR_DAYS) / horizonDays;
-      } else {
-        // До первого сеттлмента дальше, чем весь горизонт: оферта не успевает
-        // рассчитаться ни разу. Числа за горизонт у неё нет — ни шанса выйти, ни
-        // риска продажи: всё это наступает после горизонта.
-        horizonInfo = { cycles: 0, n: 0, independent: 0, series: null };
-      }
+    if (path && basis > 0) {
+      // Если выход случился на цикле k, процент в биткоине накопился за все
+      // циклы до него. Ветка «выход не состоялся» тоже стоит денег: на руках
+      // монеты по цене конца горизонта. Себестоимость входит делением.
+      profitAtExit = path.exitGrossMean == null ? null : (path.exitGrossMean * r.strike) / basis - 1;
+      fullValue = path.wMean / basis;
+      fullMedian = path.wMedian / basis;
+      // Стоимость за горизонт приводится к году геометрически — так же, как в
+      // режиме стратегии и у баз сравнения.
+      fullRate = annualize(fullValue, horizonDays);
+      fullMedianRate = annualize(fullMedian, horizonDays);
+      // Скорость безубыточного выхода: прибыль, которую выход реально
+      // приносит, взвешенная шансом его дождаться и приведённая к полному
+      // горизонту. Знаменатель именно H, а не n·цикл.
+      exitSpeed = ((profitAtExit ?? 0) * own.pExitHorizon * YEAR_DAYS) / horizonDays;
     }
 
     return {
       ...r,
       breakeven: be,
       profitable: r.strike >= be,
-      pExitHorizon,
-      horizonInfo,
-      expExitDays,
+      ...own,
       // Прибыль, накопленная к фактическому циклу выхода, — она же ось фронта.
       profitAtExit,
       // Скорость безубыточного выхода. Это НЕ ожидаемая доходность стратегии:
@@ -1938,12 +2023,6 @@ export function analyzeSellHigh({ rows, basis, qty, spot, history, measure = 'ma
       fullRate,
       fullMedian,
       fullMedianRate,
-      vsHold,
-      vsHoldMoney: vsHold == null ? null : vsHold * spot * sold,
-      vsHoldMedian,
-      // Обычная лимитная продажа на той же цене: шанс, что цена дойдёт до неё за
-      // горизонт, и сравнение за срок самой оферты.
-      pTouchHorizon: touch ? touch(r.strike) : null,
       // Запас над порогом безубытка в процентах цены.
       cushion: be > 0 ? r.strike / be - 1 : null,
       payoutBtc,
@@ -2052,16 +2131,25 @@ export function frontierWithMargins(rows) {
   });
 }
 
-/** Шанс, что цена хотя бы раз за горизонт дойдёт до страйка сверху, — по цене опционов. */
-function horizonTouch(surface, spot, horizonDays) {
-  if (!surface || !(spot > 0) || !(horizonDays > 0)) return null;
-  const T = horizonDays / YEAR_DAYS;
-  const forward = forwardAt(surface, spot, T);
+/**
+ * Шанс, что цена хотя бы раз за горизонт дойдёт до страйка сверху, — на тех же
+ * траекториях, что шанс самой оферты. Поэтому он не бывает ниже: цена расчёта
+ * выше страйка — значит, лимитный ордер на той же цене уже сработал.
+ */
+function horizonTouch(base, spot) {
+  const up = base?.touchUp;
+  if (!up?.length || !(spot > 0)) return null;
   return (strike) => {
-    const sigma = volAt(surface, spot, strike, T);
-    if (!(sigma > 0)) return null;
-    const p = digitalProbability({ direction: 'SellHigh', forward, strike, sigma, Teff: T, skew: volSlopeAt(surface, spot, strike, T) });
-    return touchProbability({ direction: 'SellHigh', spot, forward, strike, sigma, T, p });
+    if (strike <= spot) return 1;
+    const x = strike / spot;
+    let lo = 0;
+    let hi = up.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (up[mid] >= x) hi = mid;
+      else lo = mid + 1;
+    }
+    return (up.length - lo) / up.length;
   };
 }
 
@@ -2420,15 +2508,18 @@ export function computeStrategy({ rows, history, spot, horizonDays, riskFree = 0
   const usable = rows.filter(
     (r) => !isOut(r) && !r.stratBelowUsdt && Number.isFinite(r.stratGeo) && Number.isFinite(r.stratRisk),
   );
-  const front = paretoFront(usable, 'stratGeo', 'stratRisk');
+  const scen = base ?? history.scenarioPaths(horizonDays);
+  // На горизонте, который укладывается в историю меньше десяти раз, порядок
+  // оферт на фронте решает случай: фронта нет, базы сравнения остаются.
+  const thin = scen != null && scen.independent < MIN_STRATEGY_SPANS;
+  const front = thin ? new Set() : paretoFront(usable, 'stratGeo', 'stratRisk');
   for (const r of usable) r.stratPareto = front.has(r);
 
-  const scen = base ?? history.scenarioPaths(horizonDays);
   const hold = scen?.hold ?? null;
   // Почему фронт пуст, если он пуст: это разные ответы, и путать их нельзя.
   const live = rows.filter((r) => !isStale(r));
   const priced = live.filter((r) => Number.isFinite(r.stratGeo));
-  const reason = !scen ? 'history' : !live.length ? 'options' : !priced.length ? 'horizon' : !front.size ? 'usdt' : '';
+  const reason = !scen ? 'history' : !live.length ? 'options' : !priced.length ? 'horizon' : thin ? 'thin' : !front.size ? 'usdt' : '';
   // Ближайшие к USDT — чтобы было видно, сколько до него не хватает.
   const near = reason === 'usdt' ? priced.filter((r) => !isOut(r) && Number.isFinite(r.stratRisk)).sort((a, b) => b.stratGeo - a.stratGeo).slice(0, 3) : [];
   // Сроки, первый расчёт которых позже горизонта: они в сравнении не участвуют.
@@ -2449,6 +2540,7 @@ export function computeStrategy({ rows, history, spot, horizonDays, riskFree = 0
     scenario: scen
       ? {
           cagr: scen.cagr,
+          growth: scen.growth,
           histVol: scen.histVol,
           scenarioVol: scen.scenarioVol,
           series: scen.series,
@@ -2495,7 +2587,8 @@ function mixGeo(term, v5, usdt) {
 /**
  * Для каждой строки: при каком росте BTC её геометрический итог выше, чем у USDT
  * и чем у смеси BTC и USDT с той же потерей в худших 5%. Те же траектории
- * наклоняются на разный рост (tilt), порядок и разброс не меняются.
+ * сдвигаются на разный рост центральной линии — в тех же единицах, что поле
+ * «Рост BTC»; порядок и разброс не меняются.
  *
  * Возвращает по строке:
  *   usdtFrom — с какого роста лучше USDT (null — ни при каком в пределах сетки);
@@ -2510,11 +2603,9 @@ export function* growthBands({ rows, base, ladder, spot, horizonDays, riskFree }
   const sched = settlementSchedule(rows[0].timing, horizonDays);
   if (!sched.n || !base) return rows.map(() => null);
   const usdt = 1 + (riskFree * horizonDays) / YEAR_DAYS;
-  const g0 = Number.isFinite(base.cagr) ? base.cagr : null;
   const at = (growth) => {
-    const tilt = growth == null || g0 == null ? 0 : Math.log((1 + growth) / (1 + g0));
-    const res = runProduct({ rows, base, sched, ladder, spot, horizonDays, riskFree, tilt, keepValues: true });
-    const k = Math.exp((tilt * horizonDays) / YEAR_DAYS);
+    const res = runProduct({ rows, base, sched, ladder, spot, horizonDays, riskFree, growth, keepValues: true });
+    const k = growth == null ? 1 : growthLean(base, growth, base.bars);
     const term = new Float64Array(base.paths);
     for (let p = 0; p < base.paths; p++) term[p] = base.ratio[p * base.width + base.bars] * k;
     return res.map((x) => {
@@ -2529,7 +2620,7 @@ export function* growthBands({ rows, base, ladder, spot, horizonDays, riskFree }
     table.push(at(g));
     yield;
   }
-  const here = at(g0);
+  const here = at(null);
   // Граница между соседними узлами — линейно по разнице логарифмов.
   const cross = (j, r, key) => {
     const a = table[j][r][key];

@@ -17,19 +17,20 @@ import {
   rolloverDelay,
   hasOpenProducts,
   UnknownProducts,
+  clock,
 } from './feeds.js';
-import { fetchTreasuryFile, fetchSofr, pickRate, validCurve } from './rates.js';
+import { fetchTreasuryFile, fetchSofr, pickRate, refreshRate, validCurve } from './rates.js';
 import { buildSurface } from './surface.js';
 import { computeFrame, createFrameState, runPathSlice } from './frame.js';
 import { Archive, STATS_INTERVAL_MS, PRUNE_INTERVAL_MS } from './archive.js';
 import { History, isStale, OPTIONS_MAX_AGE_MS, MIN_INDEPENDENT_WINDOWS } from './model.js';
 import { basisFromConversion, interestRate, parseDuration, MS_DAY } from './quant.js';
-import { needShare } from './pay.js';
+import { needShare, MIN_STRATEGY_SPANS } from './pay.js';
 import { smileTail } from './smile.js';
-import { listTerms, reviveTerms, liveProduct } from './terms.js';
+import { listTerms, reviveTerms, followLadder, subscriptionWindow } from './terms.js';
 import { scatterChart, ladderChart } from './charts.js';
-import { fmtPct, fmtSigned, fmtUsd, fmtMoney, fmtBtc, fmtSpan, fmtGrowth, termName, plural, listWords, NB } from './format.js';
-import { decisionWords, scaleHtml, facts, parkHtml, buyHtml, sellHtml, whyHtml } from './view.js';
+import { fmtEdge, fmtLimit, fmtPct, fmtSigned, fmtUsd, fmtMoney, fmtBtc, fmtSpan, fmtGrowth, termName, plural, listWords, NB } from './format.js';
+import { decisionWords, scaleHtml, facts, parkHtml, buyHtml, sellHtml, whyHtml, waitSpan } from './view.js';
 
 // ───────────────────────────────────────────────────────── состояние
 
@@ -46,6 +47,8 @@ const state = {
   sofr: null,
   bybitUsdt: null,
   rate: null,
+  // Первый заход за ставкой закончен: до этого «источник не отвечает» — неправда.
+  rateTried: false,
   // Ставка по BTC нужна отдельно: Sell High запирает монету, и стоимость этого
   // простоя измеряется ставкой по монете, а не по доллару.
   riskFreeBtc: null,
@@ -59,9 +62,10 @@ const state = {
   lastQuoteAt: 0,
   lastOptionsAt: 0,
   errors: [],
-  // Продукт на графике лестницы — целиком, а не номером: после переката по нему
-  // находится такой же новый.
+  // Выбранный для графика лестницы продукт — целиком, а не номером: после переката
+  // по нему находится такой же новый. ladderShown — что на графике сейчас.
   ladder: null,
+  ladderShown: null,
   termsDropped: [],
   frame: null,
 };
@@ -188,13 +192,13 @@ async function loadProducts() {
 let rolloverTimer = null;
 function scheduleRollover() {
   clearTimeout(rolloverTimer);
-  const delay = rolloverDelay(state.products, Date.now());
+  const delay = rolloverDelay(state.products, clock.now());
   rolloverTimer = setTimeout(() => rolloverCheck(0), delay ?? 20_000);
 }
 
 async function rolloverCheck(attempt) {
   await loadProducts();
-  if (hasOpenProducts(state.products, Date.now()) || attempt >= 15) {
+  if (hasOpenProducts(state.products, clock.now()) || attempt >= 15) {
     await bootstrapQuotes();
     render();
     scheduleRollover();
@@ -205,19 +209,25 @@ async function rolloverCheck(attempt) {
 
 async function bootstrapQuotes() {
   // Первичное заполнение по REST, чтобы таблица не пустовала до первого снимка потока.
-  const ids = state.products.map((p) => p.productId);
-  const results = await Promise.allSettled(ids.map((id) => fetchQuote(id)));
-  for (const r of results) {
-    if (r.status === 'fulfilled' && r.value) state.quotes.set(String(r.value.productId), r.value);
-  }
-  state.lastQuoteAt = Date.now();
+  // Каждая лестница ложится сразу: одна зависшая не держит остальные.
+  await Promise.allSettled(
+    state.products.map(async (p) => {
+      const q = await fetchQuote(p.productId);
+      if (!q) return;
+      state.quotes.set(String(q.productId), q);
+      state.lastQuoteAt = clock.now();
+      if (!state.booted) render();
+    }),
+  );
 }
 
 async function loadOptions() {
   try {
-    const tickers = await fetchOptionTickers();
-    state.surface = buildSurface(tickers, Date.now());
-    state.lastOptionsAt = Date.now();
+    const surface = buildSurface(await fetchOptionTickers(), clock.now());
+    // Меньше двух дат — это не снимок рынка: остаётся прошлый, пока не устареет.
+    if (surface.expiries.length < 2) throw new Error('пришли без цен');
+    state.surface = surface;
+    state.lastOptionsAt = clock.now();
     clearError('опционы:');
   } catch (e) {
     pushError(`опционы: ${e.message}`);
@@ -246,27 +256,32 @@ async function loadHistory() {
 }
 
 /**
- * Ставка T-bill. Файл ветки data — раз в шесть часов; пока он не отвечает —
- * повтор через минуту, потом реже (до десяти минут), а рядом загружается SOFR.
+ * Ставка T-bill. Файл ветки data — раз в шесть часов; пока он не отвечает или
+ * протух — повтор через минуту, потом реже (до десяти минут), а рядом загружаются
+ * SOFR и депозит Bybit. Порядок — в rates.js.
  */
 let rateTimer = null;
 async function loadTreasury(attempt = 0) {
   clearTimeout(rateTimer);
-  try {
-    state.treasury = await fetchTreasuryFile();
-    state.treasuryCached = state.treasury;
+  const got = await refreshRate({
+    load: { file: fetchTreasuryFile, sofr: fetchSofr, deposit: () => fetchRiskFree('USDT') },
+    now: clock.now,
+    attempt,
+    needDeposit: state.bybitUsdt == null,
+  });
+  if (got.file) state.treasury = got.file;
+  if (got.sofr) state.sofr = got.sofr;
+  if (got.deposit != null) state.bybitUsdt = got.deposit;
+  if (got.ok) {
+    state.treasuryCached = got.file;
     try {
-      localStorage.setItem(RATE_KEY, JSON.stringify(state.treasury));
+      localStorage.setItem(RATE_KEY, JSON.stringify(got.file));
     } catch {
       /* приватный режим */
     }
-    rateTimer = setTimeout(() => loadTreasury(), 6 * 3600_000);
-  } catch {
-    // Старый файл остаётся в работе, пока ему меньше десяти дней: так решает pickRate.
-    rateTimer = setTimeout(() => loadTreasury(attempt + 1), Math.min(600_000, 60_000 * 2 ** attempt));
-    state.sofr = (await fetchSofr().catch(() => null)) ?? state.sofr;
-    if (state.bybitUsdt == null) state.bybitUsdt = await fetchRiskFree('USDT');
   }
+  state.rateTried = true;
+  rateTimer = setTimeout(() => loadTreasury(got.ok ? 0 : attempt + 1), got.retryMs);
   render();
 }
 
@@ -301,20 +316,21 @@ function currentRate() {
     sofr: state.sofr,
     deposit: state.bybitUsdt,
     horizonDays: horizonDays(),
-    now: Date.now(),
+    now: clock.now(),
+    pending: !state.rateTried,
   });
 }
 
 /**
- * VIP сейчас. По пятницам (UTC) VIP-оферты открыты всем, поэтому включаются сами;
- * сохранённая настройка не меняется, а выключить их можно на этот день.
+ * VIP сейчас. По пятницам (UTC) VIP-оферты открыты всем, поэтому включаются сами.
+ * Галочка в пятницу действует только на этот день: сохранённую настройку не меняет.
  */
-function vipNow(now = Date.now()) {
+function vipNow(now = clock.now()) {
   const d = new Date(now);
   const day = d.toISOString().slice(0, 10);
   const friday = d.getUTCDay() === 5;
-  const auto = friday && !ui.vip && ui.vipOffDay !== day;
-  return { on: Boolean(ui.vip) || auto, auto, friday, day };
+  const off = friday && ui.vipOffDay === day;
+  return { on: (Boolean(ui.vip) || friday) && !off, auto: friday && !ui.vip && !off, friday, day };
 }
 
 const isOpen = (key) => Boolean(ui.open[key]);
@@ -332,7 +348,7 @@ function conversionBasis() {
 
 /**
  * Кадр: все вычисления без DOM — в frame.js. Траекторный слой нужен не всегда:
- * без раскрытых фронтов, таблиц и цены покупки он не считается вовсе.
+ * без раскрытых фронтов, таблиц и задачи «Продать» он не считается вовсе.
  */
 function computeCurrentFrame() {
   const info = conversionBasis();
@@ -341,17 +357,19 @@ function computeCurrentFrame() {
   const frame = computeFrame(frameState, {
     products: state.products,
     quotes: state.quotes,
-    now: Date.now(),
+    now: clock.now(),
     spot: state.spot,
     surface: state.surface,
     optionsAt: state.lastOptionsAt,
     history: state.history,
     riskFree: state.rate?.rate ?? null,
+    rate: state.rate,
     riskFreeBtc: state.riskFreeBtc,
     stats: state.stats,
     ui: { ...ui, vip: vipNow().on, mode: fronts ? ui.mode : 'single' },
     basis: sells ? (info?.basis ?? null) : null,
-    paths: fronts || isOpen('offers') || (sells && info != null),
+    sells,
+    paths: fronts || isOpen('offers') || sells,
   });
   state.scenarioInfo = frame.scenarioInfo;
   state.varCurve = frame.varCurve;
@@ -426,7 +444,7 @@ function percentileCell(r) {
 }
 
 const paidCell = (r) => (r.pay == null ? DASH : `${fmtPct(r.pay.paid, 0)} / ${r.pay.need == null ? '—' : fmtPct(r.pay.need, 0)}`);
-const edgeCell = (r) => (r.pay?.edge == null ? DASH : `<span class="${cls(r.pay.edge)}" title="погрешность ±${fmtPct(r.pay.edgeSd, 1)}">${fmtSigned(r.pay.edge, 1)}</span>`);
+const edgeCell = (r) => (r.pay?.edge == null ? DASH : `<span class="${cls(r.pay.edge)}" title="погрешность ±${fmtPct(r.pay.edgeSd, 1)}">${fmtEdge(r.pay.edge)}</span>`);
 const volEdgeCell = (r) => (r.belowRiskFree ? BELOW_RF : `<span class="${cls(r.volEdge)}">${fmtSigned(r.volEdge, 1)}</span>`);
 const depthCell = (r, field, digits = 2) => (Number.isFinite(r.depth?.[field]) ? fmtPct(r.depth[field], digits) : DASH);
 const stressCell = (r) => fmtPct(r.lossRN?.stress, 1);
@@ -441,7 +459,7 @@ function limitCell(r) {
 /** Сколько ещё живёт котировка. */
 function quoteCell(r) {
   if (!(r.quoteExpiresAt > 0)) return DASH;
-  const left = (r.quoteExpiresAt - Date.now()) / 1000;
+  const left = (r.quoteExpiresAt - clock.now()) / 1000;
   return left < 0 ? '<span class="neg">истекла</span>' : `${left.toFixed(0)} с`;
 }
 
@@ -459,6 +477,7 @@ function stepCell(x) {
 }
 
 const settleCell = (r) => fmtTime(r.timing.settle);
+const closesCell = (r) => fmtTime(r.timing.subEnd);
 
 // Третий элемент — колонка видна сразу; остальные — по кнопке «все колонки».
 const BUY_COLUMNS = [
@@ -491,6 +510,7 @@ const BUY_COLUMNS = [
   ['Ожидаемый чистый', (r) => `<span class="${cls(r.expNet)}">${fmtSigned(r.expNet, 1)}</span>`],
   ['BTC при покупке', (r) => fmtBtc(r.money?.btcIfConverted, 6)],
   ['Котировка', quoteCell],
+  ['Подписка до', closesCell],
   ['Расчёт', settleCell],
 ];
 
@@ -514,13 +534,14 @@ const SELL_COLUMNS = [
   ['Прибыль, USDT', (r) => `<span class="${cls(r.profitUsdt)}">${fmtUsd(r.profitUsdt)}</span>`],
   ['Прибыль за цикл', (r) => `<span class="${cls(r.profitPct)}">${fmtSigned(r.profitPct, 2)}</span>`],
   ['Лимитный ордер за горизонт', (r) => fmtPct(r.pTouchHorizon, 1)],
-  ['Ждать, не дольше горизонта', (r) => fmtSpan(Math.round(r.expExitDays))],
+  ['Ждать, не дольше горизонта', (r) => waitSpan(r.expExitDays)],
   ['Прибыль × шанс, год', (r) => fmtPct(r.exitSpeed, 1)],
   ['К «держать», типично', (r) => `<span class="${cls(r.vsHoldMedian)}">${fmtSigned(r.vsHoldMedian, 1)}</span>`],
   ['Упущенный рост, худшие 5\u00a0%', stressCell],
   ['Премия σ', volEdgeCell],
   ['Циклов до безубытка', recoveryCell],
   ['Котировка', quoteCell],
+  ['Подписка до', closesCell],
   ['Расчёт', settleCell],
 ];
 
@@ -547,7 +568,7 @@ const EXIT_FRONT_COLUMNS = [
   ['Шанс за горизонт', (r) => fmtPct(r.pExitHorizon, 1)],
   ['Лимитный ордер', (r) => fmtPct(r.pTouchHorizon, 1)],
   ['Циклов', (r) => (r.horizonInfo ? String(r.horizonInfo.cycles) : '—')],
-  ['Ждать, не дольше горизонта', (r) => fmtSpan(Math.round(r.expExitDays))],
+  ['Ждать, не дольше горизонта', (r) => waitSpan(r.expExitDays)],
   ['Прибыль × шанс, год', (r) => fmtPct(r.exitSpeed, 1)],
   ['К «держать BTC»', (r) => `<span class="${cls(r.vsHold)}">${fmtSigned(r.vsHold, 1)}</span>`],
   ['Платят / нужно', paidCell],
@@ -630,7 +651,7 @@ function renderTerms() {
 function renderHead(frame) {
   $('spot').textContent = state.spot ? `${fmtUsd(state.spot)}${NB}$` : '—';
   const dot = $('ws-dot');
-  const age = state.lastQuoteAt ? (Date.now() - state.lastQuoteAt) / 1000 : null;
+  const age = state.lastQuoteAt ? (clock.now() - state.lastQuoteAt) / 1000 : null;
   const { stale = 0, total = 0, options = false } = frame?.freshness ?? {};
   let tone = '';
   let text = 'котировок пока нет';
@@ -641,23 +662,38 @@ function renderHead(frame) {
   else if (age != null) [tone, text] = ['warn', 'поток молчит'];
   dot.className = `dot ${tone}`;
   $('ws-text').textContent = text;
-  const ends = state.products.map((p) => Number(p.subscribeEndAt)).filter((t) => t > Date.now());
-  $('closes').textContent = ends.length ? `окно закроется через ${fmtSpan((Math.min(...ends) - Date.now()) / MS_DAY)}` : '';
+  const w = subscriptionWindow(state.products, frame?.decision?.best?.productId ?? null, clock.now());
+  const closes = $('closes');
+  closes.textContent = w ? `${w.product ? `подписка на ${termName(w.product.duration)} закроется` : 'окно закроется'} через ${fmtSpan((w.at - clock.now()) / MS_DAY)}` : '';
+  // У 8-часового окно своё, на часы раньше остальных: оно в подсказке.
+  const by = new Map();
+  for (const p of state.products) if (p.status === 'Available' && Number(p.subscribeEndAt) > clock.now()) by.set(Number(p.subscribeEndAt), [...new Set([...(by.get(Number(p.subscribeEndAt)) ?? []), termName(p.duration)])]);
+  closes.title = [...by.entries()].sort((a, b) => a[0] - b[0]).map(([at, names]) => `${listWords(names)}: до ${fmtTime(at)}`).join('\n');
 }
+
+/**
+ * Чего ещё ждёт запуск; пусто — всё пришло. По части лестниц решать рано: на полсекунды
+ * вспыхнуло бы «не окупается ничего». Отказавший источник запуск не держит: booted.
+ */
+function loadingWhat() {
+  if (!state.rate && !state.rateTried) return state.booted || (state.surface && quotesFull()) ? 'Загружается ставка T-bill' : 'Загружаются котировки';
+  return state.booted || (state.surface && state.spot && quotesFull()) ? '' : 'Загружаются котировки';
+}
+const quotesFull = () => state.products.length > 0 && state.products.every((p) => p.status !== 'Available' || state.quotes.has(String(p.productId)));
 
 function renderHero(frame) {
   const w = decisionWords(frame, ui);
-  // Пока запуск не закончен, «нет данных» — это загрузка, а не сбой.
-  const loading = frame.decision.state === 'wait' && !state.booted;
+  const waiting = loadingWhat();
+  const loading = waiting !== '';
   $('hero').dataset.tone = loading ? 'off' : w.tone;
-  $('d-status').textContent = loading ? 'Загружаются котировки' : w.status;
+  $('d-status').textContent = loading ? waiting : w.status;
   $('d-eye').textContent = w.eye;
   $('d-big').textContent = loading ? '…' : w.big;
   $('d-cap').textContent = loading ? '' : w.cap;
   setHtml($('d-todo'), loading ? 'Идёт расчёт' : w.todo.join('<br>'));
   $('d-act').textContent = loading ? '' : w.act;
   const scale = scaleHtml(frame, ui);
-  $('scale-box').hidden = !scale;
+  $('scale-box').hidden = loading || !scale;
   if (scale) setHtml($('scale'), scale);
   const list = facts(frame, ui, { rate: state.rate, histVol: frame.histVol });
   setHtml($('facts'), loading ? '' : list.map((f) => `<div><h4>${f.name}</h4><b>${f.value}</b><p class="${f.warn ? 'warn' : ''}">${f.text}</p></div>`).join(''));
@@ -679,12 +715,15 @@ function renderTask(frame) {
     const gap = state.spot ? state.spot / info.basis - 1 : null;
     line.textContent = `BTC достался по ${fmtUsd(info.basis)}${info.note ? ` (${info.note})` : ''}` + (gap == null ? '' : `, сейчас цена ${gap < 0 ? 'ниже' : 'выше'} на ${fmtPct(Math.abs(gap), 1)}.`);
   }
+  if (ui.task !== 'sell') state.taskShown = null;
   if (ui.task === 'park') return setHtml($('task-body'), parkHtml(frame, ui));
   if (ui.task === 'buy') return setHtml($('task-body'), buyHtml(frame, ui, state.spot));
-  // Продажа с ценой покупки считается по траекториям: пока слой не готов, на
+  // Продажа считается по траекториям: пока слой не готов, на
   // экране остаётся прошлый ответ этой же задачи.
-  if (frame.ready || !frame.basis || state.taskShown !== `sell|${frame.basis}|${ui.horizon}`) setHtml($('task-body'), sellHtml(frame, ui, state.spot));
-  if (frame.ready) state.taskShown = `sell|${frame.basis}|${ui.horizon}`;
+  const key = `sell|${frame.basis}|${ui.horizon}`;
+  const historyFailed = state.errors.some((e) => e.startsWith('история цен'));
+  if (frame.ready || state.taskShown !== key) setHtml($('task-body'), sellHtml(frame, ui, state.spot, { historyFailed }));
+  state.taskShown = frame.ready ? key : state.taskShown === key ? key : null;
   return undefined;
 }
 
@@ -701,7 +740,7 @@ function renderSettings() {
     ui.terms.length ? `сроки: ${ui.terms.length}` : '',
   ].filter(Boolean);
   $('settings-note').textContent = own.length ? `— ${own.join(', ')}` : '';
-  $('cagr').placeholder = state.scenarioInfo?.auto != null ? `авто: ${fmtUsd(state.scenarioInfo.auto * 100, 2)}` : 'авто';
+  $('cagr').placeholder = 'без прогноза';
   $('rf-opp').placeholder = state.rate && state.rate.source !== 'typed' ? `авто: ${fmtUsd(state.rate.rate * 100, 2)}` : 'авто';
 }
 
@@ -714,7 +753,7 @@ function applyMode() {
   $('strategy-panel').hidden = !strategy;
   $('mode-note').textContent = strategy
     ? `Одна и та же оферта повторяется, пока цена не уйдёт ниже страйка; дальше BTC держится до конца ${ui.horizon} дней.`
-    : 'Сегодняшняя покупка: процент с учётом блокировки против шанса получить BTC. Это карта рынка, а не совет: совет — вверху страницы.';
+    : 'Сегодняшняя покупка: процент с учётом блокировки против шанса получить BTC. Это карта рынка, а не совет: совет — вверху страницы. Ставка при покупке может сдвинуться до 5\u00a0%.';
 }
 
 const whyLine = (r) => `<div class="why">${r.isVip ? '<span class="vip">VIP</span> ' : ''}${r.bestTag ?? ''}</div>`;
@@ -754,7 +793,7 @@ function strategyCardFor(r) {
 }
 
 const ANCHORS = {
-  edge: ['Наибольшее преимущество', (v) => fmtSigned(v, 1), 'в год к T-bill'],
+  edge: ['Наибольшее преимущество', (v) => fmtEdge(v), 'в год к T-bill'],
   paid: ['Больше всего платят за риск', (v) => fmtPct(v, 0), 'рыночной платы'],
   money: ['Ближе всех к цене опциона', (v) => fmtSigned(v, 1), 'в год'],
   expected: ['Лучшее матожидание по истории', (v) => fmtSigned(v, 1), 'в год'],
@@ -785,7 +824,7 @@ function anchorsHtml(meta, anchors, line) {
 
 function renderFronts(frame) {
   if (ui.mode === 'strategy') return renderStrategy(frame);
-  setHtml($('best'), frame.best.map(cardFor).join('') || `<p class="empty">С шансом до ${fmtPct(ui.maxP, 0)} оферт на фронте нет</p>`);
+  setHtml($('best'), frame.best.map(cardFor).join('') || `<p class="empty">С шансом до ${fmtLimit(ui.maxP)} оферт на фронте нет</p>`);
   setHtml($('anchors'), anchorsHtml(ANCHORS, frame.anchors, (r) => `шанс ${fmtPct(r.pConv, 0)}, платят ${paidCell(r)}`));
   renderTable('frontier', $('frontier-table'), FRONTIER_COLUMNS, frame.frontier);
   const below = frame.buy.filter((r) => r.belowAlt && !isStale(r)).length;
@@ -808,6 +847,7 @@ function renderStrategy(frame) {
       : {
           history: 'Истории цен не хватает на этот горизонт',
           options: frame.missing === 'котировки устарели' ? 'Котировки устарели — сравнивать нечего' : frame.missing ? `Совета нет: ${frame.missing}` : 'Нет свежих цен опционов — сравнивать не с чем',
+          thin: `Фронт стратегии на ${H} дней не строится: в истории всего ${Math.round(s.scenario?.independent ?? 0)} независимых отрезков такой длины, нужно хотя бы ${MIN_STRATEGY_SPANS}. Порядок оферт решал бы случай`,
           horizon: `Все сроки длиннее горизонта: за ${H} дней ни одна оферта не рассчитается`,
           usdt: `Держать USDT под ${fmtPct(s.usdtGeo, 2)}: за ${H} дней лучше нет ни одной оферты`,
         }[s.reason] ?? `Лучше USDT под ${fmtPct(s.usdtGeo, 2)} за ${H} дней: ${s.rows.length} ${plural(s.rows.length, 'оферта', 'оферты', 'оферт')} на фронте`;
@@ -821,11 +861,15 @@ function renderStrategy(frame) {
   renderTable('strategy', $('strategy-table'), STRATEGY_COLUMNS, rows);
   const note = [];
   if (s) {
-    if (s.btcAnnualGeo != null) {
+    if (s.btcAnnual != null) {
+      note.push(`Для сравнения на тех же траекториях: USDT ${fmtPct(s.usdtGeo, 2)} в год, BTC в среднем ${fmtSigned(s.btcAnnual, 1)}, типичный исход ${fmtSigned(s.btcAnnualMedian, 0)}.`);
+      const line = fmtSigned(s.scenario?.growth, 0);
       note.push(
-        `Для сравнения на тех же траекториях: USDT ${fmtPct(s.usdtGeo, 2)}, BTC ${fmtSigned(s.btcAnnualGeo, 1)} в год (в среднем ${fmtSigned(s.btcAnnual, 0)}, по медиане ${fmtSigned(s.btcAnnualMedian, 0)}).`,
-        `Рост BTC ${fmtPct(state.scenarioInfo?.cagr, 1)} в год — ${state.scenarioInfo?.typed ? 'задан вами' : 'вровень с T-bill, без прогноза'}.`,
+        state.scenarioInfo?.typed
+          ? `Рост BTC ${line} в год задан вами: это рост центральной линии, средняя цена при таком разбросе растёт быстрее.`
+          : 'Без прогноза: средняя цена BTC как в опционах. Типичный исход ниже среднего, потому что среднее держат редкие большие росты.',
       );
+      if (rows.length) note.push(`«При росте BTC» в карточках — рост центральной линии${state.scenarioInfo?.typed ? '' : `, без прогноза она ${line} в год`}.`);
     }
     if (s.skipped.length) note.push(`Не участвуют, расчёт позже горизонта: ${listWords(s.skipped.map((x) => termName(x.duration)))}.`);
     if (s.scenario) note.push(`Траекторий ${fmtUsd(s.scenario.paths)}, независимых отрезков истории — около ${Math.round(s.scenario.independent)}.`);
@@ -834,27 +878,24 @@ function renderStrategy(frame) {
 }
 
 function renderCharts(frame) {
-  const strategy = ui.mode === 'strategy' && frame.strategy?.scenario;
+  const strategy = ui.mode === 'strategy' && frame.strategy?.scenario && frame.strategy.reason !== 'thin';
   const durations = [...new Set(state.products.map((p) => p.duration))].sort((a, b) => parseDuration(a) - parseDuration(b));
   $('scatter-title').textContent = strategy ? `Итог стратегии и шанс закончить ${ui.horizon} дней в BTC` : 'Процент и шанс получить BTC';
   $('scatter-hint').textContent = 'Линия — фронт: лучше сразу по обеим осям оферты нет.';
   scatterChart($('scatter'), frame.buy, strategy
     ? { durations, onHover: showTip, xKey: 'stratRisk', yKey: 'stratGeo', frontKey: 'stratPareto', xLabel: 'шанс закончить в BTC', yLabel: 'итог, годовых', showThreshold: false }
     : { durations, maxP: ui.maxP, onHover: showTip, xLabel: 'шанс получить BTC', yLabel: 'APR с учётом блокировки' });
-  const p = state.ladder;
+  const p = state.ladderShown;
   ladderChart($('ladder'), frame.all.filter((r) => r.productId === p?.productId), { title: p ? `${termName(p.duration)}${p.isVipProduct ? ' · VIP' : ''}` : '', onHover: showTip });
 }
 
-/** Продукт на графике: выбранный, после переката — такой же новый, иначе лучший. */
+/** Продукт на графике: выбранный, после переката — такой же новый; выбора не было — лучший. */
 function pickLadder(frame) {
-  const rows = frame.all ?? [];
-  const alive = (p) => p && rows.some((r) => r.productId === p.productId);
-  let p = liveProduct(state.products, state.ladder, Date.now());
-  if (!alive(p)) {
-    const best = frame.decision.best ?? frame.scale.map((g) => g.row).filter(Boolean).sort((a, b) => b.pay.edge - a.pay.edge)[0] ?? rows[0];
-    p = state.products.find((x) => x.productId === best?.productId) ?? null;
-  }
-  state.ladder = p;
+  const best = frame.decision.best ?? frame.decision.near[0] ?? frame.all?.[0];
+  const fallback = state.products.find((x) => x.productId === best?.productId) ?? null;
+  const { wanted, shown } = followLadder({ products: state.products, wanted: state.ladder, now: clock.now(), fallback });
+  state.ladder = wanted;
+  state.ladderShown = shown;
 }
 
 function renderOffers(frame) {
@@ -867,8 +908,8 @@ function renderOffers(frame) {
 
 function renderSells(frame) {
   const rows = frame.analyzed ?? [...frame.sell].sort((a, b) => (b.pay?.edge ?? -Infinity) - (a.pay?.edge ?? -Infinity));
-  $('exit-box').hidden = !frame.analyzed;
-  if (frame.analyzed) {
+  $('exit-box').hidden = !frame.exitFront;
+  if (frame.exitFront) {
     setHtml($('exit-anchors'), anchorsHtml(EXIT_ANCHORS, frame.exitAnchors, (r) => `прибыль ${fmtSigned(r.profitAtExit, 1)}, шанс ${fmtPct(r.pExitHorizon, 0)}`));
     renderTable('exitfront', $('exit-front-table'), EXIT_FRONT_COLUMNS, frame.exitFront);
     const late = frame.analyzed.filter((r) => r.profitable && r.horizonInfo?.cycles === 0).length;
@@ -896,8 +937,9 @@ function freshness(frame) {
 
 function renderState(frame) {
   const { stale, total, options } = frame.freshness;
-  const age = state.lastOptionsAt ? Math.round((Date.now() - state.lastOptionsAt) / 60_000) : null;
+  const age = state.lastOptionsAt ? Math.round((clock.now() - state.lastOptionsAt) / 60_000) : null;
   const lines = [];
+  if (frame.bare?.length) lines.push(`Нет цен опционов для сроков: ${frame.bare.map(termName).join(', ')}.`);
   if (options) lines.push(`Опционы устарели: ${age == null ? 'снимка нет' : `снимок ${age} мин назад`}, порог ${OPTIONS_MAX_AGE_MS / 60_000} мин. Советы приостановлены.`);
   if (stale) lines.push(stale >= total ? 'Устарели все котировки, советы приостановлены.' : `Устарели ${stale} котировок из ${total}, в советы они не идут.`);
   if (state.rate?.warn) lines.push(`${state.rate.label}: ${state.rate.warn}.`);
@@ -907,7 +949,7 @@ function renderState(frame) {
   $('stale-banner').textContent = lines.join(' ');
 
   const parts = [`продуктов ${state.products.length}`, `котировок ${state.quotes.size}`];
-  if (spotWatch.quiet(Date.now())) parts.push('цена BTC — запросами: поток молчит');
+  if (spotWatch.quiet(clock.now())) parts.push('цена BTC — запросами: поток молчит');
   if (state.surface) parts.push(`дат опционов ${state.surface.expiries.length}`);
   if (state.lastOptionsAt) parts.push(`опционы от ${fmtTime(state.lastOptionsAt)}`);
   if (state.history) {
@@ -926,6 +968,7 @@ function renderState(frame) {
     const n = Object.keys(state.stats.buckets).length;
     parts.push(`архив платы за риск: ${state.stats.days} дн.${n ? '' : ', перцентиль появится после трёх разных дней'}`);
   } else parts.push(state.archiveOpening ? 'архив открывается' : state.archive ? 'архив платы за риск копится' : 'архив недоступен');
+  if (Math.abs(clock.skew) > 30_000) parts.push(`часы компьютера ${clock.skew < 0 ? 'спешат' : 'отстают'} на ${Math.round(Math.abs(clock.skew) / 1000)} с, время взято с Bybit`);
   parts.push(ui.tz === 'utc' ? 'время UTC' : 'время местное');
   setHtml($('diag'), parts.join(' · ') + (state.errors.length ? `<br><span class="neg">${state.errors.join(' · ')}</span>` : ''));
 }
@@ -1022,20 +1065,18 @@ function bindControls() {
   }
 
   $('maxp').value = ui.maxP * 100;
-  $('maxp-view').textContent = fmtPct(ui.maxP, ui.maxP * 100 % 1 ? 1 : 0);
+  $('maxp-view').textContent = fmtLimit(ui.maxP);
   $('maxp').oninput = (e) => {
     const p = Number(e.target.value) / 100;
-    $('maxp-view').textContent = fmtPct(p, (p * 100) % 1 > 1e-9 ? 1 : 0);
+    $('maxp-view').textContent = fmtLimit(p);
     set('maxP', p);
   };
 
   $('vip').onchange = (e) => {
     const v = vipNow();
     if (v.friday) {
-      // В пятницу галочка меняет только этот день; если VIP включён в
-      // настройках, выключение снимает и настройку.
+      // В пятницу галочка меняет только этот день, настройка остаётся.
       ui.vipOffDay = e.target.checked ? '' : v.day;
-      if (ui.vip && !e.target.checked) ui.vip = false;
     } else ui.vip = e.target.checked;
     savePrefs();
     render();
@@ -1141,7 +1182,7 @@ function checkModuleConsistency() {
   if (!(far?.need > 0) || needShare('BuyLow', 200, 0.1) !== null) problems.push('pay.js');
   if (typeof smileTail !== 'function') problems.push('smile.js');
   // Рабочая ставка без единого источника — неизвестна, а не ноль.
-  if (pickRate({ horizonDays: 90, now: Date.now() }) !== null) problems.push('rates.js');
+  if (pickRate({ horizonDays: 90, now: clock.now() }) !== null) problems.push('rates.js');
   if (problems.length) {
     pushError(`несогласованные модули (${problems.join(', ')}) — обновите страницу с очисткой кэша`);
     console.error('Несогласованные модули:', problems);
@@ -1153,21 +1194,26 @@ async function main() {
   bindControls();
   checkModuleConsistency();
 
-  state.spot = await fetchSpot().catch(() => null);
+  // Каждый источник загружается сам по себе, и страница рисуется по мере прихода:
+  // зависший запрос не держит остальные. Предел ожидания — в rates.js (timedFetch).
+  const paint = () => render();
+  fetchSpot().then((p) => (state.spot ??= p)).catch(() => {}).then(paint);
+  loadTreasury().then(loadRemoteStats);
+  fetchRiskFree('USDT').then((r) => (state.bybitUsdt = r ?? state.bybitUsdt)).then(paint);
+  // Ставка по монете нужна для Sell High: там заперт биткоин, и стоимость этого
+  // простоя измеряется ставкой по биткоину, а не по доллару.
+  fetchRiskFree('BTC').then((r) => (state.riskFreeBtc = r)).then(paint);
+  loadHistory().then(paint);
+  const quotes = loadProducts().then(() => {
+    scheduleRollover();
+    render();
+    return bootstrapQuotes();
+  });
+  Promise.allSettled([quotes, loadOptions().then(paint)]).then(() => {
+    state.booted = true;
+    render();
+  });
   render();
-  await loadProducts();
-
-  // Опционы, котировки и ставка — параллельно; каждый источник сам переживает сбой.
-  await Promise.all([
-    loadOptions(),
-    bootstrapQuotes(),
-    loadTreasury().then(loadRemoteStats),
-    fetchRiskFree('USDT').then((r) => (state.bybitUsdt = r)),
-    // Ставка по монете нужна для Sell High: там заперт биткоин, и стоимость
-    // этого простоя измеряется ставкой по биткоину, а не по доллару.
-    fetchRiskFree('BTC').then((r) => (state.riskFreeBtc = r)),
-  ]);
-  state.booted = true;
 
   // Архив открывается в фоне и запуск не держит. Если базу занимает вкладка со
   // старой версией панели, открытие ждёт, пока её закроют.
@@ -1194,15 +1240,11 @@ async function main() {
       setInterval(() => archive.prune(), PRUNE_INTERVAL_MS);
       render();
     });
-  render();
-
-  loadHistory().then(render);
-
   // Незнакомый productId в потоке — возможно, вышли новые продукты: список
   // запрашивается сразу, не дожидаясь пятиминутного обновления.
   const unknownIds = new UnknownProducts();
   const offers = new OfferStream({
-    onSnapshot: (data, at) => {
+    onSnapshot: (data) => {
       const wanted = new Set(state.products.map((p) => String(p.productId)));
       const ids = [];
       for (const row of data) {
@@ -1210,8 +1252,9 @@ async function main() {
         if (!wanted.has(String(row.p))) continue;
         state.quotes.set(String(row.p), normalizeWsOffer(row));
       }
-      state.lastQuoteAt = at;
-      if (unknownIds.shouldFetch(ids, wanted, Date.now())) {
+      state.lastQuoteAt = clock.now();
+      // Пока списка нет, незнакомы все: его уже запрашивает запуск.
+      if (wanted.size && unknownIds.shouldFetch(ids, wanted, clock.now())) {
         loadProducts().then(() => {
           unknownIds.settle(new Set(state.products.map((p) => String(p.productId))));
           render();
@@ -1225,20 +1268,22 @@ async function main() {
   offers.start();
 
   const applySpot = (price) => {
+    const first = state.spot == null;
     state.spot = price;
+    if (first) render();
   };
   // Соединение может остаться открытым и замолчать: тогда спот тянется по REST
   // раз в 15 секунд, пока поток не оживёт.
-  spotWatch.start(Date.now());
+  spotWatch.start(clock.now());
   new SpotStream((price) => {
-    spotWatch.heard(Date.now());
+    spotWatch.heard(clock.now());
     applySpot(price);
   }).start();
   setInterval(() => {
-    if (!spotWatch.due(Date.now())) return;
+    if (!spotWatch.due(clock.now())) return;
     fetchSpot()
       .then((price) => {
-        if (price > 0 && spotWatch.quiet(Date.now())) applySpot(price);
+        if (price > 0 && spotWatch.quiet(clock.now())) applySpot(price);
       })
       .catch(() => {});
   }, 5_000);
@@ -1251,13 +1296,12 @@ async function main() {
     await loadProducts();
     await bootstrapQuotes();
   }, 5 * 60_000);
-  scheduleRollover();
   // Пока жив поток, котировки приходят каждые несколько секунд и добирать их по
   // REST незачем. Как только поток встал, пятиминутного цикла мало: ставка живёт
   // меньше минуты, и блоки рекомендаций мигали бы — живые полминуты из каждых
   // пяти. Поэтому при тишине в потоке тянем лестницы чаще.
   setInterval(() => {
-    const quiet = state.wsStatus !== 'open' || Date.now() - state.lastQuoteAt > 40_000;
+    const quiet = state.wsStatus !== 'open' || clock.now() - state.lastQuoteAt > 40_000;
     if (quiet) bootstrapQuotes();
   }, 40_000);
   setInterval(loadHistory, 30 * 60_000);

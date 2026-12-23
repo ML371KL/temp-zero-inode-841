@@ -22,6 +22,7 @@ import {
   computeStrategy,
   analyzeSellHigh,
   pickBestSell,
+  sellHorizon,
   exitFrontier,
   pickExitAnchors,
   pickStrategyCards,
@@ -35,6 +36,7 @@ import {
 } from './model.js';
 import { settlementSchedule, YEAR_DAYS } from './quant.js';
 import { atmVarianceCurve, surfaceAt } from './surface.js';
+import { NEED_MAX_DAYS } from './pay.js';
 import { decide, payScale } from './pay.js';
 import { termKey, matchTerms } from './terms.js';
 
@@ -88,6 +90,9 @@ function makeJob(fs, need, ctx, at) {
       apy: r.apy,
       offerVol: r.offerVol,
       sigmaAtm: r.sigmaAtm,
+      sigma: r.sigma,
+      forward: r.forward,
+      optionPrice: r.optionPrice,
       timing: r.timing,
     }));
     const ladders = laddersFrom(snap, ctx.spot, market);
@@ -242,17 +247,15 @@ function attach(fs, side, rows, ctx, at) {
 }
 
 /**
- * Рост BTC: введённый или, если поле пусто, вровень с альтернативной ставкой —
- * тот же геометрический темп, что у «держать USDT» за горизонт. Прежнее «среднее
- * по истории» зависело от двух цен, первой и последней, и ходило за рынком:
- * 36% на вершине октября 2025-го, 4,6% на дне 5 декабря 2026-го.
+ * Рост BTC: введённый — рост центральной линии траекторий, в год. Поле пусто — null:
+ * прогноза нет, средняя цена на каждую дату равна форварду из опционов. «Рост вровень
+ * с T-bill» по центральной линии прогнозом был: средняя цена выходила +33% в год.
  */
-export function growthAssumption(cagrText, riskFree, horizonDays) {
-  const auto = annualize(1 + ((riskFree ?? 0) * horizonDays) / YEAR_DAYS, horizonDays);
+export function growthAssumption(cagrText) {
   const typed = cagrText === '' || cagrText == null ? null : Number(cagrText) / 100;
   // Ниже −95% годовых считать нечего; сверху — десятикратный рост.
   const ok = typed != null && Number.isFinite(typed);
-  return { cagr: ok ? Math.min(Math.max(typed, -0.95), 10) : auto, auto, typed: ok };
+  return { cagr: ok ? Math.min(Math.max(typed, -0.95), 10) : null, typed: ok };
 }
 
 /**
@@ -260,16 +263,19 @@ export function growthAssumption(cagrText, riskFree, horizonDays) {
  *
  * inp: products, quotes, now (мс), spot, surface, optionsAt, history,
  *      riskFree (альтернативная ставка; null — неизвестна, советов нет),
+ *      rate — она же с источником (pickRate): слова «сверх T-bill» и запрет
+ *      советовать «взять» по депозиту Bybit,
  *      riskFreeBtc, stats (сводка перцентилей),
  *      ui: { vip, amount, bad, maxP, measure, mode, horizon, cagr, terms, convQty },
  *      basis — себестоимость BTC (null, если не введена),
- *      paths — false: траекторный слой сейчас никому не нужен и не считается.
+ *      paths — false: траекторный слой сейчас никому не нужен и не считается,
+ *      sells — слой нужен и офертам Sell High (с введённой ценой покупки — всегда).
  */
 export function computeFrame(fs, inp) {
   const { ui } = inp;
   const at = inp.now;
   const horizonDays = Number(ui.horizon) || 90;
-  const scenarioInfo = inp.history ? growthAssumption(ui.cagr, inp.riskFree, horizonDays) : null;
+  const scenarioInfo = growthAssumption(ui.cagr);
   const surface = inp.surface ? surfaceAt(inp.surface, at) : null;
   const varCurve = surface ? atmVarianceCurve(surface) : null;
   const ctx = {
@@ -278,7 +284,7 @@ export function computeFrame(fs, inp) {
     horizonDays,
     riskFree: inp.riskFree ?? 0,
     riskFreeBtc: inp.riskFreeBtc ?? 0,
-    cagr: scenarioInfo?.cagr ?? null,
+    cagr: scenarioInfo.cagr,
     // Вырожденная поверхность (меньше двух экспираций) — это отсутствие данных.
     surface: varCurve ? surface : null,
     optionsAt: inp.optionsAt,
@@ -313,9 +319,13 @@ export function computeFrame(fs, inp) {
 
   let ready = true;
   const need = [];
-  if (inp.history && inp.spot > 0 && inp.paths !== false) {
+  // Без цен опционов траекторий нет: ряд «как было» — это прогноз роста и разброса
+  // из прошлого, и числа по нему стояли бы рядом с прочерками как настоящие.
+  const layered = Boolean(inp.history && ctx.surface && inp.spot > 0 && inp.paths !== false);
+  const sells = Boolean(basis || inp.sells);
+  if (layered) {
     const wanted = [{ side: 'BuyLow', rows: allBuy }];
-    if (basis) wanted.push({ side: 'SellHigh', rows: allSell });
+    if (sells) wanted.push({ side: 'SellHigh', rows: allSell });
     let refresh = false;
     for (const w of wanted) {
       if (!w.rows.length) continue;
@@ -346,20 +356,29 @@ export function computeFrame(fs, inp) {
   const buy = filtered(allBuy);
   const sell = filtered(allSell);
 
+  // Сроки, у чьих дат расчёта нет цен опционов: снимок пришёл не весь.
+  const bare = [...new Map([...buy, ...sell].filter((r) => r.noQuotes && r.timing.tauDays <= NEED_MAX_DAYS).map((r) => [r.duration, r.timing.tauDays])).entries()]
+    .sort((a, b) => a[1] - b[1])
+    .map(([duration]) => duration);
   const missing = !inp.spot
     ? 'нет цены BTC'
     : !inp.products?.length || !allBuy.length
       ? 'нет оферт'
       : inp.riskFree == null
         ? 'неизвестна ставка T-bill'
-        : allBuy.optionsStale
+        : allBuy.optionsStale || !varCurve
           ? 'нет свежих цен опционов'
-          : allBuy.every(isStale)
-            ? 'котировки устарели'
-            : '';
+          : bare.length
+            ? 'цены опционов пришли не на все сроки'
+            : allBuy.every(isStale)
+              ? 'котировки устарели'
+              : '';
   const out = {
     ready,
     missing,
+    bare,
+    // Истории нет: шанса и итога за горизонт не посчитать.
+    noHistory: !inp.history,
     buy,
     sell,
     all: allBuy,
@@ -368,11 +387,12 @@ export function computeFrame(fs, inp) {
     basis,
     horizonDays,
     riskFree: inp.riskFree,
+    rate: inp.rate ?? null,
     scenarioInfo,
     varCurve,
     surface,
     // Решение первого экрана и шкала от траекторий не зависят.
-    decision: decide(buy, { maxP: ui.maxP, missing: missing || (buy.length ? '' : 'в выбранных сроках нет оферт') }),
+    decision: decide(buy, { maxP: ui.maxP, missing: missing || (buy.length ? '' : 'в выбранных сроках нет оферт'), weakRate: inp.rate?.source === 'deposit' }),
     scale: payScale(buy, { maxP: ui.maxP }),
     best: pickBest({ rows: buy, maxP: ui.maxP }),
     anchors: pickAnchors(buy, { measure: ui.measure, riskFree: inp.riskFree }),
@@ -386,16 +406,19 @@ export function computeFrame(fs, inp) {
   const market = { surface: ctx.surface, riskFree: ctx.riskFree, riskFreeBtc: ctx.riskFreeBtc };
   const base = fs.sides.BuyLow?.base ?? null;
   // Риск за горизонт — из приложенного слоя (pathLayer здесь ничего не считает).
-  if (inp.history && inp.paths !== false) {
+  if (layered) {
     markHorizonRisk(buy, inp.history, inp.spot, horizonDays, ctx.riskFree, market);
     // Строки фронта — копии: риск за горизонт появился только что.
     out.frontier = frontierWithMargins(buy);
   }
-  if (ui.mode === 'strategy' && inp.history && inp.paths !== false) {
+  if (base) scenarioInfo.mean = annualize(base.hold.gross, horizonDays);
+  if (ui.mode === 'strategy' && inp.history && inp.paths !== false && !layered) {
+    out.strategy = { horizonDays, reason: 'options', near: [], skipped: [], rows: [] };
+  } else if (ui.mode === 'strategy' && layered) {
     out.strategy = computeStrategy({ rows: buy, history: inp.history, spot: inp.spot, horizonDays, riskFree: ctx.riskFree, market, base });
     if (out.strategy) {
       const list = out.strategy.rows;
-      out.strategyCards = pickStrategyCards(list);
+      out.strategyCards = pickStrategyCards(list, undefined, buy);
       const shown = [...new Set([...out.strategyCards, ...out.strategy.near, ...list])].slice(0, GROWTH_ROWS);
       const sig = signature(ctx);
       const known = fs.growth.sig === sig ? fs.growth.rows : new Map();
@@ -404,23 +427,32 @@ export function computeFrame(fs, inp) {
       if (old && base && !fs.job) fs.job = makeGrowthJob(fs, shown, ctx, at);
     }
   }
+  const sellBase = layered && sells ? (fs.sides.SellHigh?.base ?? null) : null;
+  if (sells && !basis) {
+    const view = sellHorizon({ base: sellBase, spot: inp.spot, horizonDays, qty: Number(ui.convQty) || 0 });
+    for (const r of sell) Object.assign(r, view(r));
+  }
   if (basis) {
     const analyzed = analyzeSellHigh({
       rows: sell,
       basis,
       qty: Number(ui.convQty) || 0,
       spot: inp.spot,
-      history: inp.history,
+      history: layered ? inp.history : null,
       measure: ui.measure,
       horizonDays,
       riskFree: ctx.riskFree,
       market,
-      hold: fs.sides.SellHigh?.base?.hold ?? null,
+      base: sellBase,
     });
     out.analyzed = analyzed;
-    out.bestSell = pickBestSell({ rows: analyzed });
-    out.exitFront = exitFrontier(analyzed);
-    out.exitAnchors = pickExitAnchors(analyzed);
+    // Без траекторий отбирать нечем: по шансу за одну сделку наверх выходили
+    // самые длинные сроки, и это выглядело советом.
+    if (sellBase) {
+      out.bestSell = pickBestSell({ rows: analyzed });
+      out.exitFront = exitFrontier(analyzed);
+      out.exitAnchors = pickExitAnchors(analyzed);
+    }
   }
   out.jobPending = Boolean(fs.job);
   return out;
