@@ -4,15 +4,18 @@
 //
 // Сырой архив (history/ГГГГ-ММ-ДД.ndjson) нужен для бэктеста: по нему видно,
 // какие ставки реально предлагались в каждый момент. Сводка (apr-stats.json)
-// компактна и грузится страницей, чтобы отвечать на вопрос «40% — это много
-// или мало для такого страйка и срока».
+// компактна и грузится страницей, чтобы отвечать на вопрос «щедро ли платят за
+// риск для такого страйка и срока»: перцентиль считается по доле рыночной платы,
+// а не по ставке — ставка растёт вместе с волатильностью.
 
 import { readFile, writeFile, mkdir, readdir, rm } from 'node:fs/promises';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import path from 'node:path';
 import { fetchProducts, fetchQuote, fetchOptionTickers, fetchSpot, fetchRiskFree } from '../web/feeds.js';
 import { buildSurface, volAt, forwardAt } from '../web/surface.js';
-import { apyFromE8, bucketKey, summarizeBuckets, utcDay, QUANTILE_LEVELS } from '../web/quant.js';
+import { bucketKey, summarizeBuckets, utcDay, QUANTILE_LEVELS } from '../web/quant.js';
+import { buildRows } from '../web/model.js';
+import { rateForHorizon, validCurve } from '../web/rates.js';
 
 export { bucketKey };
 
@@ -57,6 +60,24 @@ async function collect() {
 
   const surface = options.length ? buildSurface(options, now) : null;
 
+  // Доля платы за риск у каждой оферты — той же функцией, что на странице.
+  // Альтернативная ставка — кривая казначейства из этого же каталога, если она там есть.
+  let curve = null;
+  try {
+    curve = JSON.parse(await readFile(path.join(argOut, 'treasury.json'), 'utf8'));
+  } catch {
+    /* ставки ещё нет */
+  }
+  const rate = validCurve(curve) ? rateForHorizon(curve, 90).rate : null;
+  const share = new Map();
+  if (surface && rate != null) {
+    const book = new Map(available.map((p, k) => [String(p.productId), quotes[k].status === 'fulfilled' ? quotes[k].value : null]).filter(([, q]) => q));
+    for (const direction of ['BuyLow', 'SellHigh']) {
+      const rows = buildRows({ products: available, quotes: book, direction, now, spot, surface, history: null, riskFree: rate, riskFreeBtc: 0.001, amount: 0, vip: true, measure: 'rn' });
+      for (const r of rows) if (Number.isFinite(r.pay?.paid)) share.set(`${r.productId}|${direction}|${r.strike}`, Number(r.pay.paid.toFixed(4)));
+    }
+  }
+
   const offers = [];
   for (let k = 0; k < available.length; k++) {
     const res = quotes[k];
@@ -67,7 +88,7 @@ async function collect() {
       ['SellHigh', res.value.sellHighPrice],
     ]) {
       for (const lv of list || []) {
-        offers.push([p.productId, dir === 'BuyLow' ? 0 : 1, Number(lv.selectPrice), Number(lv.apyE8)]);
+        offers.push([p.productId, dir === 'BuyLow' ? 0 : 1, Number(lv.selectPrice), Number(lv.apyE8), share.get(`${p.productId}|${dir}|${Number(lv.selectPrice)}`) ?? null]);
       }
     }
   }
@@ -175,12 +196,14 @@ async function rebuildStats(dir) {
       const meta = new Map(
         (snap.p || []).map((row) => [String(row[0]), { vip: row[2], tenor: (Number(row[4]) - Number(row[3])) / 86_400_000 }]),
       );
-      for (const [pid, dirFlag, strike, apyE8] of snap.o || []) {
+      for (const [pid, dirFlag, strike, , paid] of snap.o || []) {
+        // В старых снимках доли нет — в сводку они не идут.
+        if (!Number.isFinite(paid)) continue;
         const m = meta.get(String(pid));
         if (!m || !(m.tenor > 0)) continue;
         const key = bucketKey(m.tenor, m.vip, dirFlag === 0 ? 'BuyLow' : 'SellHigh', strike / snap.s - 1);
         if (!key) continue;
-        obs.push({ key, value: apyFromE8(apyE8), day: utcDay(snap.t) });
+        obs.push({ key, value: paid, day: utcDay(snap.t) });
       }
     }
   }
@@ -196,6 +219,7 @@ async function rebuildStats(dir) {
   }
 
   return {
+    kind: 'share',
     updated: Date.now(),
     windowDays: STATS_DAYS,
     snapshots,

@@ -17,9 +17,10 @@ on:
 permissions:
   contents: write
 
-# Две записи одновременно затёрли бы друг друга при форс-пуше ветки data.
+# Одна очередь на всех, кто пишет в ветку data: здесь же живёт ставка T-bill
+# (treasury.yml), и две записи одновременно затёрли бы друг друга.
 concurrency:
-  group: dual-assets-record
+  group: dual-assets-data
   cancel-in-progress: false
 
 jobs:
@@ -33,24 +34,13 @@ jobs:
         with:
           node-version: 24
 
-      - name: Забрать текущее состояние ветки data
-        run: |
-          git clone --depth 1 --branch data "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" data-branch 2>/dev/null || {
-            echo "ветки data ещё нет, создаём с нуля"
-            mkdir -p data-branch
-          }
+      - name: Забрать ветку data
+        run: bash scripts/data-branch.sh pull "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
 
       - name: Снять снимок и пересобрать сводку
         run: node scripts/record.mjs --out data-branch
 
-      - name: Опубликовать одиночным коммитом
-        run: |
-          cd data-branch
-          rm -rf .git
-          git init -q
-          git config user.name "dual-assets-recorder"
-          git config user.email "actions@github.com"
-          git add -A
-          git commit -q -m "Снимок котировок $(date -u '+%Y-%m-%d %H:%M UTC')"
-          git push -q --force "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" HEAD:data
-          echo "опубликовано: $(du -sh . | cut -f1)"
+      - name: Записать в ветку data одним коммитом
+        env:
+          SQUASH: "1"
+        run: bash scripts/data-branch.sh push "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" "Снимок котировок"

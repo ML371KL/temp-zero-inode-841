@@ -15,7 +15,13 @@
 // (~350 в минуту без VIP и ~700 с VIP), и после каждой записи сводка
 // пересобиралась из всего архива: неделя открытой вкладки — 2,4 с и 0,6 ГБ на
 // пересборку. Теперь снимок — не чаще раза в 10 минут, сводка — по таймеру раз
-// в 15 минут и вне отрисовки, чистка старше 60 дней — и пока вкладка открыта.
+// в 15 минут и вне отрисовки.
+//
+// Записываются два ряда: сама ставка (как раньше) и доля платы за риск —
+// сколько от рыночной цены риска отдаёт оферта. Перцентиль на странице — по
+// доле: ставка растёт вместе с волатильностью, и после обвала её перцентиль
+// зеленел бы почти везде, хотя платят не щедрее. Ряд ставок хранится год: это
+// единственная история ставок Bybit, которая вообще есть.
 
 import { QUANTILE_LEVELS, bucketKey, parseDuration, summarizeAggregates, tenorFromKey, utcDay } from './quant.js';
 
@@ -24,10 +30,12 @@ export { QUANTILE_LEVELS };
 const DB_NAME = 'dual-assets-archive';
 // Версия 3: агрегаты «корзина, сутки» вместо сырых точек. Записи версии 2
 // переносятся при обновлении (migrateSamples), а не стираются.
-const DB_VERSION = 3;
+// Версия 4 добавляет ряд долей; прежние записи не трогаются.
+const DB_VERSION = 4;
 const OLD_STORE = 'samples';
 const AGG_STORE = 'aggs';
 const DAY_STORE = 'days';
+const SHARE_STORE = 'shares';
 
 // Как часто класть точку. Котировки живут секунды, но нам нужна не каждая
 // из них, а равномерная сетка: иначе активные минуты просмотра перевесят.
@@ -35,8 +43,10 @@ export const SAMPLE_INTERVAL_MS = 10 * 60_000;
 // Как часто пересобирать сводку и как часто чистить старое.
 export const STATS_INTERVAL_MS = 15 * 60_000;
 export const PRUNE_INTERVAL_MS = 24 * 3600_000;
-// Глубина хранения.
+// Глубина сводки: доли старше в перцентиль не идут.
 export const KEEP_DAYS = 60;
+// Глубина хранения обоих рядов.
+export const STORE_DAYS = 400;
 // Пороги показа перцентиля: и наблюдений достаточно, и они из РАЗНЫХ суток.
 // Порог в одних наблюдениях набирался за двадцать минут открытой вкладки, и
 // перцентиль по такому архиву мерил дрожание спота внутри одной ячейки,
@@ -46,8 +56,13 @@ const MIN_BUCKET_DAYS = 3;
 // Ставка хранится целым числом ×1e8 — ровно как её отдаёт биржа (apyE8): без
 // потерь и вдвое компактнее числа с плавающей точкой.
 export const APY_SCALE = 1e8;
+// Доля платы хранится целым ×1e4: сотая доля процента.
+export const SHARE_SCALE = 1e4;
 
-/** Точки снимка: по одной на корзину, ключ записи — сутки и корзина. */
+/**
+ * Точки снимка: по одной на корзину, ключ записи — сутки и корзина.
+ * e8 — ставки ×1e8, share — доли платы ×1e4 (у строк, где доля посчитана).
+ */
 export function samplePoints(rows, now) {
   const day = utcDay(now);
   const seen = new Map();
@@ -59,10 +74,13 @@ export function samplePoints(rows, now) {
     const k = bucketKey(tenor, r.isVip, r.direction, r.moneyness);
     if (!k) continue;
     const id = `${day}|${k}`;
-    if (!seen.has(id)) seen.set(id, []);
-    seen.get(id).push(Math.round(r.apy * APY_SCALE));
+    if (!seen.has(id)) seen.set(id, { e8: [], share: [] });
+    const at = seen.get(id);
+    at.e8.push(Math.round(r.apy * APY_SCALE));
+    // Без свежих опционов и без альтернативной ставки доля неверна — не пишется.
+    if (Number.isFinite(r.pay?.paid) && !r.optionsStale && !r.noRate) at.share.push(Math.round(Math.max(-20, Math.min(20, r.pay.paid)) * SHARE_SCALE));
   }
-  return [...seen].map(([id, e8]) => ({ id, day, k: id.slice(id.indexOf('|') + 1), e8 }));
+  return [...seen].map(([id, v]) => ({ id, day, k: id.slice(id.indexOf('|') + 1), e8: v.e8, share: v.share }));
 }
 
 /**
@@ -122,7 +140,7 @@ export function wantedKeys(aggs, today) {
   return out;
 }
 
-/** Сводка в формате record.mjs из агрегатов и записей по суткам. */
+/** Сводка перцентилей доли платы из агрегатов и записей по суткам. */
 export function buildStats(aggs, dayRecs, now) {
   if (!aggs.length) return null;
   const buckets = summarizeAggregates(aggs, {
@@ -130,7 +148,7 @@ export function buildStats(aggs, dayRecs, now) {
     minN: MIN_BUCKET_N,
     minDays: MIN_BUCKET_DAYS,
     keys: wantedKeys(aggs, utcDay(now)),
-    scale: APY_SCALE,
+    scale: SHARE_SCALE,
   });
   let earliest = Infinity;
   let snapshots = 0;
@@ -140,6 +158,7 @@ export function buildStats(aggs, dayRecs, now) {
   }
   return {
     source: 'local',
+    kind: 'share',
     updated: now,
     snapshots,
     spanDays: Number.isFinite(earliest) ? (now - earliest) / 86_400_000 : 0,
@@ -170,6 +189,8 @@ function openDb(onBlocked) {
         ? tx.objectStore(AGG_STORE)
         : db.createObjectStore(AGG_STORE, { keyPath: 'id' });
       if (!aggs.indexNames.contains('day')) aggs.createIndex('day', 'day');
+      const shares = db.objectStoreNames.contains(SHARE_STORE) ? tx.objectStore(SHARE_STORE) : db.createObjectStore(SHARE_STORE, { keyPath: 'id' });
+      if (!shares.indexNames.contains('day')) shares.createIndex('day', 'day');
       const days = db.objectStoreNames.contains(DAY_STORE) ? tx.objectStore(DAY_STORE) : db.createObjectStore(DAY_STORE, { keyPath: 'day' });
       // Версия 2 хранила сырые точки: переносим их в агрегаты в той же
       // транзакции обновления, и только потом удаляем старое хранилище.
@@ -238,18 +259,22 @@ export class Archive {
     if (!points.length) return false;
     this.lastSampleAt = now;
     try {
-      const tx = this.db.transaction([AGG_STORE, DAY_STORE], 'readwrite');
-      const aggs = tx.objectStore(AGG_STORE);
+      const tx = this.db.transaction([AGG_STORE, SHARE_STORE, DAY_STORE], 'readwrite');
       const days = tx.objectStore(DAY_STORE);
-      for (const p of points) {
-        const get = aggs.get(p.id);
+      const append = (store, p, list) => {
+        if (!list.length) return;
+        const get = store.get(p.id);
         get.onsuccess = () => {
           const prev = get.result;
-          const v = new Int32Array((prev?.v.length ?? 0) + p.e8.length);
+          const v = new Int32Array((prev?.v.length ?? 0) + list.length);
           if (prev) v.set(prev.v);
-          v.set(p.e8, prev?.v.length ?? 0);
-          aggs.put({ id: p.id, day: p.day, k: p.k, v });
+          v.set(list, prev?.v.length ?? 0);
+          store.put({ id: p.id, day: p.day, k: p.k, v });
         };
+      };
+      for (const p of points) {
+        append(tx.objectStore(AGG_STORE), p, p.e8);
+        append(tx.objectStore(SHARE_STORE), p, p.share);
       }
       const day = points[0].day;
       const getDay = days.get(day);
@@ -268,23 +293,24 @@ export class Archive {
     }
   }
 
-  /** Удалить сутки глубже KEEP_DAYS. */
+  /** Удалить сутки глубже STORE_DAYS. */
   async prune(now = Date.now()) {
     if (!this.db) return;
-    const cutoff = utcDay(now) - KEEP_DAYS;
+    const cutoff = utcDay(now) - STORE_DAYS;
     try {
-      const tx = this.db.transaction([AGG_STORE, DAY_STORE], 'readwrite');
-      const index = tx.objectStore(AGG_STORE).index('day');
-      await new Promise((resolve, reject) => {
-        const req = index.openCursor(IDBKeyRange.upperBound(cutoff, true));
-        req.onsuccess = () => {
-          const cursor = req.result;
-          if (!cursor) return resolve();
-          cursor.delete();
-          cursor.continue();
-        };
-        req.onerror = () => reject(req.error);
-      });
+      const tx = this.db.transaction([AGG_STORE, SHARE_STORE, DAY_STORE], 'readwrite');
+      for (const name of [AGG_STORE, SHARE_STORE]) {
+        await new Promise((resolve, reject) => {
+          const req = tx.objectStore(name).index('day').openCursor(IDBKeyRange.upperBound(cutoff, true));
+          req.onsuccess = () => {
+            const cursor = req.result;
+            if (!cursor) return resolve();
+            cursor.delete();
+            cursor.continue();
+          };
+          req.onerror = () => reject(req.error);
+        });
+      }
       tx.objectStore(DAY_STORE).delete(IDBKeyRange.upperBound(cutoff, true));
     } catch {
       /* чистка не критична */
@@ -300,18 +326,12 @@ export class Archive {
     let aggs;
     let dayRecs;
     try {
-      const tx = this.db.transaction([AGG_STORE, DAY_STORE], 'readonly');
-      [aggs, dayRecs] = await Promise.all([done(tx.objectStore(AGG_STORE).getAll()), done(tx.objectStore(DAY_STORE).getAll())]);
+      const tx = this.db.transaction([SHARE_STORE, DAY_STORE], 'readonly');
+      const recent = IDBKeyRange.lowerBound(utcDay(now) - KEEP_DAYS);
+      [aggs, dayRecs] = await Promise.all([done(tx.objectStore(SHARE_STORE).index('day').getAll(recent)), done(tx.objectStore(DAY_STORE).getAll(recent))]);
     } catch {
       return null;
     }
     return buildStats(aggs || [], dayRecs || [], now);
-  }
-
-  async clear() {
-    if (!this.db) return;
-    const tx = this.db.transaction([AGG_STORE, DAY_STORE], 'readwrite');
-    tx.objectStore(AGG_STORE).clear();
-    tx.objectStore(DAY_STORE).clear();
   }
 }

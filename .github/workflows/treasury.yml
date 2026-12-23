@@ -1,0 +1,37 @@
+name: Ставка T-bill
+
+# Раз в сутки после публикации казначейства США кладёт кривую доходностей в
+# treasury.json ветки data. Браузер читать сайт казначейства не может (нет CORS),
+# поэтому страница берёт ставку отсюда. Ветка создаётся при первом прогоне.
+on:
+  schedule:
+    - cron: "35 21 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Одна очередь на всех, кто пишет в ветку data (см. record.yml).
+concurrency:
+  group: dual-assets-data
+  cancel-in-progress: false
+
+jobs:
+  treasury:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Забрать ветку data
+        run: bash scripts/data-branch.sh pull "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+
+      - name: Взять кривую
+        run: node scripts/treasury.mjs --out data-branch
+
+      - name: Записать в ветку data
+        run: bash scripts/data-branch.sh push "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" "Ставка T-bill"
