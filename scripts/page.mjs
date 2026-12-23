@@ -13,10 +13,22 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import path from 'node:path';
+import { availableParallelism } from 'node:os';
 
 const DAY = 86_400_000;
 const ROOT = new URL('../', import.meta.url);
 const WEB = process.env.WEB_DIR ? pathToFileURL(path.resolve(process.env.WEB_DIR) + '/') : new URL('web/', ROOT);
+
+/** Все случаи names: { имя: ответ или { error } } — не больше процессов сразу, чем тянет машина. */
+export async function runAll(names) {
+  const out = {};
+  const queue = [...names];
+  const worker = async () => {
+    for (let n = queue.shift(); n; n = queue.shift()) out[n] = await runScenario(n).catch((e) => ({ error: e.message }));
+  };
+  await Promise.all(Array.from({ length: Math.max(2, Math.floor(availableParallelism() / 2)) }, worker));
+  return out;
+}
 
 /** Запустить случай отдельным процессом. */
 export function runScenario(name) {
@@ -90,7 +102,7 @@ const DOWN = Symbol('не отвечает');
  * Открыть страницу. net(url) — ответ вместо обычного: тело, NEVER, DOWN; undefined —
  * обычный. skewMs — на сколько часы компьютера спешат против биржи.
  */
-async function open({ snap = snapshot(), prefs = {}, net = () => undefined, at = 0, speed = 10, skewMs = 0, ls = {} } = {}) {
+async function open({ snap = snapshot(), prefs = {}, net = () => undefined, at = 0, speed = process.env.CI ? 4 : 10, skewMs = 0, ls = {} } = {}) {
   const Real = Date;
   const t0 = Real.now();
   let shift = 0;
@@ -185,7 +197,8 @@ async function open({ snap = snapshot(), prefs = {}, net = () => undefined, at =
   const sleep = (ms) => new Promise((r) => later(r, ms / speed));
   /** Ждать, пока условие не выполнится, не дольше ms времени страницы. */
   const until = async (fn, ms = 60_000) => {
-    const stop = Real.now() + Math.max(ms / speed, 8_000);
+    // Медленной машине — запас по настоящему времени: здесь важно «дождались или нет».
+    const stop = Real.now() + Math.max(ms / speed, 10_000);
     while (!fn() && Real.now() < stop) await new Promise((r) => later(r, 20));
     return Boolean(fn());
   };
@@ -255,7 +268,8 @@ export const SCENARIOS = {
   async 'продать без истории'() {
     const p = await open({ net: no('/kline'), prefs: SELL });
     await p.settled();
-    await p.sleep(4_000);
+    await p.until(() => /История цен не загрузилась|0 мин/.test(p.text('task-body')), 10_000);
+    await p.sleep(1_500);
     return { task: p.text('task-body'), table: p.$('sell-table').querySelector('tbody').textContent.slice(0, 400) };
   },
   /** Полная таблица Sell High: у оферт с расчётом позже горизонта ожидания нет. */
@@ -274,8 +288,8 @@ export const SCENARIOS = {
   async 'продать: до и после цены'() {
     const p = await open({ prefs: { ...SELL, convPrice: '', open: { sells: true }, expanded: { sell: true } } });
     await p.settled();
-    await p.until(() => /Шанс|Продаст/.test(p.$('task-body').innerHTML), 20_000);
-    await p.sleep(3_000);
+    await p.until(() => /<table/.test(p.$('task-body').innerHTML), 20_000);
+    await p.sleep(2_000);
     const cells = (html, name) => {
       const head = [...html.matchAll(/<th>(.*?)<\/th>/g)].map((m) => m[1]);
       const k = head.findIndex((h) => h.startsWith(name));
@@ -283,7 +297,8 @@ export const SCENARIOS = {
     };
     const before = cells(p.$('task-body').innerHTML, 'К «держать');
     p.set('conv-price', '47000');
-    await p.sleep(4_000);
+    await p.until(() => /Выход без убытка/.test(p.text('task-body')), 20_000);
+    await p.sleep(2_000);
     const t = p.$('sell-table');
     const html = `${t.querySelector('thead').innerHTML}${t.querySelector('tbody').innerHTML}`.replace(/<tr class/g, '<tr  class');
     const head = [...html.matchAll(/<th>(.*?)<\/th>/g)].map((m) => m[1]);
