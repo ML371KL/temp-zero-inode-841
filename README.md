@@ -122,7 +122,7 @@ node scripts/frames.mjs --load docs/snapshot.json.gz
 Обновить срез: `node scripts/frames.mjs --save docs/snapshot.json.gz`.
 
 ```bash
-python -m http.server 8642 --directory web
+node scripts/serve.mjs
 ```
 
 Сборки нет: страница на голых модулях ES, открывается по адресу

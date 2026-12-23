@@ -3,8 +3,8 @@
   "configurations": [
     {
       "name": "dual-assets",
-      "runtimeExecutable": "python",
-      "runtimeArgs": ["-m", "http.server", "8642", "--directory", "web"],
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["scripts/serve.mjs"],
       "port": 8642
     }
   ]
