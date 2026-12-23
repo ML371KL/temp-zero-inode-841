@@ -10,8 +10,9 @@ import { YEAR_DAYS } from './quant.js';
 const offer = (r) => `${r.isVip ? 'VIP, ' : ''}${termName(r.duration)}, страйк${NB}${fmtUsd(r.strike)}`;
 /** Цена, по которой реально достанется BTC: процент тоже конвертируется. */
 const entry = (r) => r.strike / (1 + r.i);
-const pp = (x) => `${fmtUsd(Math.abs(x) * 100, 1)}${NB}п.п.`;
 /** Погрешность, которая больше преимущества, не должна сравняться с ним на экране. */
+// В совете «взять» погрешность — вниз: на границе «+5,7» и «±2,9» спорили бы с правилом двух погрешностей.
+const ppDown = (x) => `${fmtUsd(Math.floor(x * 1000 + 1e-9) / 10, 1)}${NB}п.п.`;
 const ppUp = (x) => `${fmtUsd(Math.ceil(x * 1000 - 1e-9) / 10, 1)}${NB}п.п.`;
 /** Сколько ждать; пусто — не считалось, а не «0 минут». */
 export const waitSpan = (days) => fmtSpan(days == null ? null : Math.round(days));
@@ -78,7 +79,7 @@ export function decisionWords(frame, ui) {
       cap: `годовых: ${offer(best)}`,
       todo: [`Взять ${best.isVip ? 'VIP ' : ''}${termName(best.duration)} со${NB}страйком ${fmtUsd(best.strike)}`, best.size?.example ? 'Сумма — по плохому исходу' : `Вложить ${fmtUsd(best.sum)}${NB}USDT`],
       act:
-        `${onSum(best)} сверх ${base.over} выходит около ${fmtMoney(best.money.gain)} за ${termName(best.duration)}, погрешность ±${pp(best.pay.edgeSd)} годовых. ` +
+        `${onSum(best)} сверх ${base.over} выходит около ${fmtMoney(best.money.gain)} за ${termName(best.duration)}, погрешность ±${ppDown(best.pay.edgeSd)} годовых. ` +
         `Шанс ${fmtPct(best.pConv, 0)} получить BTC по${NB}${fmtUsd(entry(best))}, плохой исход — минус ${fmtMoney(best.money.bad)}.`,
     };
   }
@@ -391,7 +392,7 @@ export function sellHtml(frame, ui, spot, { historyFailed = false } = {}) {
   const note = (rows) =>
     `«К держать BTC» — разница за ${ui.horizon} дней на ${qty(rows)} и в процентах от сегодняшней цены` +
     `${frame.scenarioInfo?.typed ? ' при вашем росте BTC' : ', по ценам опционов, без прогноза'}. «Нужно» — по истории.` +
-    `${rows.some((r) => r.vsHold > 0) ? ` Плюс — оттого, что после продажи доллары под ${baseOf(frame).name === 'T-bill' ? 'T-bill' : `${fmtPct(frame.riskFree, 2)} годовых`} растут быстрее фьючерсов на BTC.` : ''}` +
+    `${rows.some((r) => r.vsHold > 0) && !frame.scenarioInfo?.typed ? ` Плюс — оттого, что после продажи доллары под ${baseOf(frame).name === 'T-bill' ? 'T-bill' : `${fmtPct(frame.riskFree, 2)} годовых`} растут быстрее фьючерсов на BTC.` : ''}` +
     `${rows.some((r) => r.vsHold == null) ? ` Прочерк — расчёт позже ${ui.horizon} дней.` : ''} ${SLIP}`;
   if (!frame.basis) {
     const rows = best;

@@ -827,6 +827,12 @@ export async function run({ ok, section }) {
     const shown = [...(g.bestSell.rows ?? []), ...(g.bestSell.wait ?? [])].some((r) => r.vsHold > 0);
     return [plus > 0 && shown && /растут быстрее фьючерсов/.test(html), `оферт с плюсом ${plus}`];
   });
+  await test('«Продать»: при вписанном росте плюс не приписан фьючерсам', () => {
+    const g = frame(snap, { basis: 60000, ui: { cagr: '-30' } });
+    const html = V.sellHtml(g, uiOf({ cagr: '-30' }), snap.spot);
+    const shown = [...(g.bestSell.rows ?? []), ...(g.bestSell.wait ?? [])].some((r) => r.vsHold > 0);
+    return [shown && /при вашем росте BTC/.test(html) && !/растут быстрее фьючерсов/.test(html), 'рост −30 %'];
+  });
   await test('«к держать BTC» при вписанном росте 20 % — от форварда с этим ростом', () => {
     // Своя запись для одной сделки: распределение растянуто в lift раз, колл = lift·Call(F, K/lift).
     const g = frame(snap, { basis: 60000, ui: { cagr: '20' } });
